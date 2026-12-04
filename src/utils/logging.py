@@ -14,6 +14,8 @@ class Logger:
         self.use_wandb = False
         self.use_sacred = False
         self.use_hdf = False
+        self.jsonl = None
+        self.history = None
 
         self.stats = defaultdict(lambda: [])
 
@@ -77,13 +79,22 @@ class Logger:
         self.wandb_current_t = -1
         self.wandb_current_data = {}
 
+    def setup_jsonl(self, path, history=None):
+        self.jsonl = open(path, "a", buffering=1)
+        self.history = history
+
     def setup_sacred(self, sacred_run_dict):
         self._run_obj = sacred_run_dict
         self.sacred_info = sacred_run_dict.info
         self.use_sacred = True
 
     def log_stat(self, key, value, t, to_sacred=True):
+        if self.jsonl is not None:
+            self.jsonl.write(json.dumps({"metric": key, "value": float(value), "step": int(t)}) + "\n")
+
         self.stats[key].append((t, value))
+        if self.history is not None:
+            del self.stats[key][:-self.history]
 
         if self.use_tb:
             self.tb_logger(key, value, t)

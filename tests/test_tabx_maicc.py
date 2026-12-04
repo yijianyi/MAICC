@@ -1,0 +1,253 @@
+"""Regression checks for MAICC compatibility and TABX episode accounting."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import json
+import unittest
+
+import numpy as np
+import torch as th
+import yaml
+
+from src.modules.agents.transformer_agent import TransformerAgent
+from src.tabx_maicc.data import Records, Trajectory, collate, fit_observation_scale, preprocess_obs, trajectory_features
+from src.tabx_maicc.evaluate import soft_policy_actions
+from src.tabx_maicc.memory import Memory, Query, decision_batch
+from src.tabx_maicc.metrics import Metrics
+from src.tabx_maicc.model import TABXAgent
+from src.tabx_maicc.train import sample_update, temporal_counts
+
+
+DEVICE = th.device("cpu")
+
+
+def settings(**overrides):
+    cfg = Path(__file__).resolve().parents[1] / "src/config/algs/MAICC_TABX.yaml"
+    return dict(yaml.safe_load(cfg.read_text()), n_embd=16, n_head=2, n_layer=1) | overrides
+
+
+def episode(length, agents=1, obs_dim=3):
+    rng = np.random.default_rng(0)
+    return Trajectory(rng.normal(size=(length, agents, obs_dim)).astype(np.float32),
+                      rng.integers(0, 4, (length, agents)), rng.normal(size=length).astype(np.float32),
+                      np.zeros(length, bool), np.ones((length, agents), bool))
+
+
+class TABXMAICCTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        th.set_num_threads(1)
+
+    @th.no_grad()
+    def test_original_em_objectives_and_causal_dem_keys(self):
+        config = settings(episode_limit=4, dropout=0.0)
+        model = TABXAgent(config, (2, 3, 4)).eval()
+        args = SimpleNamespace(**vars(model.args))
+        args.env_args = {"time_limit": 4}
+        original = TransformerAgent(3, args, {}).eval()
+        original.load_state_dict(model.state_dict(), strict=False)
+        ep = episode(4, agents=2)
+        obs, actions, rewards, terminated, filled, alive = collate([ep], DEVICE)
+        pre, post = trajectory_features(rewards, terminated, config["max_return"])
+        original_terms = original.train_EM(pre, obs, actions, post, filled.unsqueeze(-1).float())
+        expected = th.stack(original_terms)
+        actual = model("em", obs, actions, rewards, terminated, filled, alive).sum(dim=1)
+        counts = th.from_numpy(temporal_counts([ep]).sum(axis=1))
+        th.testing.assert_close(actual / counts, expected, atol=2e-6, rtol=2e-5)
+        keys, _ = model.encode(obs[:, :, 0], actions[:, :, 0], post)
+        for t in range(ep.length):
+            key, _ = original.get_dem_traj_embedding(
+                pre[:, :t + 1], obs[:, :t + 1, 0], actions[:, :t + 1, 0], post[:, :t + 1])
+            th.testing.assert_close(keys[:, t], key, atol=2e-6, rtol=2e-5)
+
+    @th.no_grad()
+    def test_compact_dt_context_preserves_positions_and_logits(self):
+        config = settings(episode_limit=4, dropout=0.0)
+        model = TABXAgent(config, (1, 3, 4)).eval()
+        args = SimpleNamespace(**vars(model.args))
+        args.env_args = {"time_limit": config["episode_limit"]}
+        original = TransformerAgent(3, args, {}).eval()
+        original.load_state_dict(model.state_dict(), strict=False)
+        ep = episode(2)
+        queries = [Query(ep, 0, 1)]
+        inputs, tokens, valid = decision_batch(queries, [[(ep, 0)]], config, DEVICE)
+        self.assertEqual(tokens, 16)
+        self.assertEqual(valid.tolist(), [16])
+        obs, actions, rewards, terminated, _, _ = collate([ep], DEVICE)
+        pre, post = trajectory_features(rewards, terminated, config["max_return"])
+        co = th.zeros(2, 4, 3)
+        ca = th.zeros(2, 4, dtype=th.long)
+        cr = th.zeros(2, 4, 1)
+        cp = th.zeros(2, 4, 3)
+        cm = th.zeros(2, 4, 1)
+        co[0, :2], ca[0, :2], cr[0, :2], cp[0, :2], cm[0, :2] = (
+            obs[0, :, 0], actions[0, :, 0], pre[0], post[0], 1)
+        base = original(cr, co, ca, cp, cm, pre, obs[:, :, 0], actions[:, :, 0], post)
+        th.testing.assert_close(model("dt", *inputs), base, atol=2e-6, rtol=2e-5)
+
+    def test_query_rtg_and_completion_are_independent_of_context(self):
+        config = settings(episode_limit=4)
+        a, b, query = episode(2), episode(2), episode(2)
+        a.rewards[:] = [1.1, 0.0]
+        b.rewards[:] = [1.0, 0.0]
+        query.rewards[:] = 0
+        q = [Query(query, 0, 1)]
+        inputs, _, _ = decision_batch(q, [[(a, 0), (b, 0)]], config, DEVICE)
+        ablated, _, _ = decision_batch(q, [[]], config, DEVICE, no_context=True)
+        for feature in (2, 6):
+            th.testing.assert_close(inputs[feature][:, -2:], ablated[feature], rtol=0, atol=0)
+        self.assertEqual(inputs[2][0, -1, 2].item(), 0)
+        # Live completion occurs only below remaining RTG 0.01, and current post is unknown.
+        query = episode(4)
+        query.rewards[:] = [1.95, 0.045, 0, 0]
+        live, _, _ = decision_batch([Query(query, 0, 3)], [[]], config, DEVICE, evaluation=True)
+        self.assertEqual(live[2][0, :, 2].tolist(), [0, 1, 1, 0])
+        th.testing.assert_close(live[-1][0, :, 0], th.tensor([2., .05, .005, .005]), atol=1e-6, rtol=0)
+
+    def test_legal_soft_policies(self):
+        logits = th.tensor([[4., 100., 3.], [0., 100., 3.]])
+        legal = np.array([[True, False, True], [True, False, True]])
+        draws = np.array([[.4, .4], [.95, .01]])
+        self.assertEqual(soft_policy_actions(logits, legal, 1, draws).tolist(), [2, 0])
+        self.assertEqual(soft_policy_actions(logits, legal, 0, draws).tolist(), [0, 2])
+
+    def test_task_balanced_plan(self):
+        records = SimpleNamespace(by_task={"a": [0, 1], "b": [2]},
+                                  episodes=[episode(4), episode(6), episode(3)])
+        task, ids, steps = sample_update(records, np.random.default_rng(5), 32, 4, 0, 1)
+        self.assertEqual(len(ids), 32)
+        self.assertLess(len(set(ids)), len(ids))
+        self.assertTrue(set(ids).issubset(records.by_task[task]))
+        self.assertEqual(len(steps), 4)
+        self.assertLess(max(steps), max(records.episodes[i].length for i in ids))
+
+    def test_behavior_history_and_train_only_scales(self):
+        with TemporaryDirectory() as temp:
+            p = Path(temp)
+            obs = np.zeros((2, 1, 14), dtype=np.float32)
+            obs[:, 0, 0] = [10., 20.]
+            obs[:, 0, 12] = 1.
+            arrays = {"obs_flat": obs, "actions_behavior": np.zeros((2, 1), np.int32),
+                      "actions_reference": np.ones((2, 1), np.int32),
+                      "reward_team": np.zeros((2, 1)), "unit_is_alive": np.ones((2, 1)),
+                      "unit_team": np.zeros((2, 1)), "done": np.array([0, 1]),
+                      "truncation": np.zeros(2), "reset": np.array([1, 0]), "episode_id": np.zeros(2)}
+            for key, array in arrays.items():
+                np.save(p / f"{key}.npy", array)
+            meta = dict(task_id="fixture", record_id=0, seed=0, action_dim=4,
+                        unit_keys=["unit_00"], ally_keys=["unit_00"])
+            (p / "meta.json").write_text(json.dumps(meta))
+            behavior = Records([p], 4, "behavior")
+            teacher = Records([p], 4, "reference")
+            scales = fit_observation_scale(behavior)
+            behavior.observation_scale = teacher.observation_scale = scales
+            raw, labelled = behavior.load(0), teacher.load(0)
+            np.testing.assert_array_equal(raw.obs, preprocess_obs(obs.copy(), scales))
+            np.testing.assert_array_equal(raw.actions, labelled.actions)
+            self.assertNotEqual(raw.labels.tolist(), labelled.labels.tolist())
+            self.assertEqual(labelled.obs[:, 0, 0].tolist(), [.5, 1.])
+            self.assertEqual(labelled.obs[:, 0, 1].tolist(), [0., 0.])
+            config = settings(episode_limit=4, observation_scaling=scales)
+            model = TABXAgent(config, behavior.schema).eval()
+            m1, m2 = [Memory(model, records, config, p / "indices", DEVICE) for records in (behavior, teacher)]
+            self.assertEqual(m1.version, m2.version)
+            np.testing.assert_array_equal(m1.encode_episodes(model, [raw])[0],
+                                          m2.encode_episodes(model, [labelled])[0])
+
+    def test_filtered_search_refills_top50_before_reranking(self):
+        config = settings(n_embd=4, n_candidates=50)
+        memory = Memory.__new__(Memory)
+        memory.config, memory.width, memory.online = config, 4, []
+        # The query episode ranks first; row 51 beats the cosine-only cutoff after training rerank.
+        cosine = np.r_[1., np.linspace(.999, .981, 49), .97]
+        keys = np.column_stack((cosine, np.sqrt(1 - cosine ** 2), np.zeros((51, 2))))
+        sources = np.column_stack((np.arange(51), np.zeros(51, dtype=int)))
+        index = memory._index(keys)
+        memory.offline_index = lambda _: (index, sources)
+        memory.offsets = [0, 51]
+        memory.returns = np.zeros(51)
+        contexts = [episode(1) for _ in sources]
+        memory.load_offline = contexts.__getitem__
+        q = Query(contexts[0], 0, 0, 0)
+        q.trajectory.rewards[:] = 1.
+        embedding = np.array([[1., 0., 0., 0.]], dtype=np.float32)
+        unfiltered, filtered = Metrics(), Metrics()
+        first = memory.retrieve([q], embedding, unfiltered, rng=np.random.default_rng(0), exclude_self=False)
+        second = memory.retrieve([q], embedding, filtered, rng=np.random.default_rng(0), exclude_self=True)
+        self.assertTrue(any(ep is contexts[0] for ep, _ in first[0]))
+        self.assertTrue(any(ep is contexts[-1] for ep, _ in second[0]))
+        self.assertEqual(unfiltered.scalars()["self_supervised_action_hits"], 1)
+        self.assertEqual(filtered.scalars()["self_supervised_action_hits"], 0)
+        self.assertAlmostEqual(filtered.scalars()["1-128/top1_similarity"], .97, places=5)
+
+    def test_online_topk_matches_original_weights_and_order(self):
+        config = settings(n_embd=4, return_weight=.8, individual_return_weight=.2)
+        memory = Memory.__new__(Memory)
+        memory.config, memory.width, memory.offsets = config, 4, [0, 0]
+        cosine = np.array([.99, .9, .75])
+        vectors = np.column_stack((cosine, np.sqrt(1 - cosine ** 2), np.zeros((3, 2))))
+        team = np.array([0., .2, .1])
+        individual = np.array([0., -.8, .9])
+        examples = [episode(1) for _ in team]
+        memory.online = []
+        for ep, reward, key, predicted in zip(examples, team, vectors, individual):
+            ep.rewards[0] = reward
+            memory.online.append((ep, key.reshape(1, 1, 4), np.array([predicted])))
+        q = Query(episode(1), 0, 0)
+        metrics = Metrics()
+        actual = memory.retrieve([q], np.array([[1., 0., 0., 0.]]), metrics, online_limit=3,
+                                 rng=SimpleNamespace(random=lambda: .5))[0]
+        score = (cosine + 1) / 2 + .8 * (team + 2) / 4 + .2 * (individual + 2) / 4
+        expected = np.argsort(-score)[:2]
+        self.assertEqual([next(i for i, ep in enumerate(examples) if ep is result) for result, _ in actual],
+                         expected.tolist())
+        self.assertEqual(metrics.scalars()["1-128/online_hit_ratio"], 1)
+
+    def test_capped_episodes_and_late_candidate_shortage(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            record = root / "record-0"
+            record.mkdir()
+            length = 516
+            obs = np.zeros((length, 1, 3), np.float32)
+            obs[515] = 9
+            flags = np.zeros(length, np.uint8)
+            reset, done = flags.copy(), flags.copy()
+            reset[[0, 514]] = 1
+            done[513] = 1
+            record_data = dict(obs_flat=obs, actions_behavior=np.zeros((length, 1), np.int32),
+                               reward_team=np.zeros((length, 1), np.float32), unit_is_alive=np.ones((length, 1)),
+                               unit_team=np.zeros((length, 1)), done=done, reset=reset, truncation=flags,
+                               episode_id=np.r_[np.zeros(514), np.ones(2)])
+            for name, values in record_data.items():
+                np.save(record / f"{name}.npy", values)
+            meta = dict(task_id="fixture", record_id=0, seed=0, action_dim=4,
+                        unit_keys=["unit_00"], ally_keys=["unit_00"])
+            (record / "meta.json").write_text(json.dumps(meta))
+            records = Records([record], 512, "behavior")
+            self.assertEqual(records.transitions.tolist(), [128, 128, 128, 128])
+            self.assertEqual(records.counts["capped"], 1)
+            self.assertEqual(records.counts["incomplete"], 1)
+            ep = records.load(0)
+            self.assertFalse(ep.terminated[-1])
+            config = settings()
+            model = TABXAgent(config, records.schema).eval()
+            memory = Memory(model, records, config, root / "indices", DEVICE)
+            memory.build(model)
+            memory.open()
+            keys, _ = memory.encode_episodes(model, [ep])
+            metrics = Metrics()
+            contexts = memory.retrieve([Query(ep, 0, 511, 0)], keys[0, -1, :], metrics,
+                                       rng=np.random.default_rng(0))
+            self.assertEqual(len(contexts[0]), 1)
+            self.assertEqual(metrics.scalars()["385-512/padding_hits"], 1)
+            self.assertEqual(metrics.scalars()["385-512/self_episode_hits"], 1)
+            config_k1 = config | {"k": 1}
+            k1 = TABXAgent(config_k1, records.schema).eval()
+            k1.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("DT")}, strict=False)
+            self.assertEqual(Memory(k1, records, config_k1, root / "indices", DEVICE).version, memory.version)
+
+
+if __name__ == "__main__":
+    unittest.main()
