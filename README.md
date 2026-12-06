@@ -69,17 +69,19 @@ from the episode end reason, so a natural finish at step 512 remains terminal.
 The model estimates per-field max-absolute scales from live training
 observations in either format.
 
-Set `DATA_MERGED` to the path to your `data-merged` directory. This example
-trains on HDF5 tasks 130 and 147 and validates on task 651. The four-GPU
-command runs offline validation and saves checkpoints. It can run before
-initializing TABX.
+Set `DATA_MERGED` to the path to your published HDF5 collection. Set `SPLIT`
+to a new directory outside the collection. The split command holds out one
+matched `half` and `high` shard pair per task by default, keeping those seeds
+together. It writes manifests and symbolic links under `train` and `val`.
+The four-GPU command then runs offline training and saves checkpoints.
 
 ```bash
+python -m src.tabx_maicc.split_tabx_h5 "$DATA_MERGED" "$SPLIT"
+
 torchrun --standalone --nproc-per-node=4 -m src.tabx_maicc \
   --seed 0 --em-updates "${EM_UPDATES}" --dt-updates "${DT_UPDATES}" \
-  --train-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/130" \
-                  "$DATA_MERGED/hp/coach-medium-32tasks-v1/147" \
-  --validation-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/651"
+  --train-records "$SPLIT/train" \
+  --validation-records "$SPLIT/val"
 ```
 
 After training exits successfully, read `final_checkpoint` from the training
@@ -103,8 +105,7 @@ Supply an evaluation protocol and select task IDs from
 
 ```bash
 python -m src.tabx_maicc --evaluate-checkpoint "$FINAL_CHECKPOINT" \
-  --train-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/130" \
-                  "$DATA_MERGED/hp/coach-medium-32tasks-v1/147" \
+  --train-records "$SPLIT/train" \
   --task-bank /path/to/1106_tasks_merged_multiagent.json \
   --eval-protocol /path/to/eval.json
 ```
