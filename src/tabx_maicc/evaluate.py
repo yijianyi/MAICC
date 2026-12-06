@@ -1,4 +1,4 @@
-"""Fixed validation with teacher-forced actions and live AnyTABX rollouts."""
+"""Fixed validation with teacher-forced actions and live TABX rollouts."""
 
 from collections import defaultdict
 from hashlib import sha256
@@ -15,6 +15,7 @@ from src.components.epsilon_schedules import DecayThenFlatSchedule
 from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
 from .memory import Query, decision_batch
 from .metrics import Latency, Metrics, append_json
+from .tabx_tasks import load_task_params
 
 
 def validate_actions(model, records, memory, config, device):
@@ -42,47 +43,69 @@ def validate_actions(model, records, memory, config, device):
     return result
 
 
-class AnyTABX:
+MAICC_ROOT = Path(__file__).resolve().parents[2]
+
+
+def tabx_source(repo, protocol_revision):
+    pin = subprocess.check_output(
+        ["git", "-C", str(MAICC_ROOT), "ls-tree", "HEAD", "--", "TABX"], text=True).split()
+    if len(pin) != 4 or pin[:2] != ["160000", "commit"]:
+        raise ValueError("The current MAICC commit does not record a TABX submodule")
+    pinned_revision = pin[2]
+    repo = Path(repo).resolve()
+    top = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True)
+    if top.returncode or Path(top.stdout.strip()).resolve() != repo:
+        raise ValueError(f"TABX checkout missing at {repo}. Run git submodule update --init --recursive -- TABX")
+    revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    if revision != pinned_revision:
+        raise ValueError(f"MAICC pins TABX at {pinned_revision}, found {revision} in {repo}")
+    if protocol_revision != revision:
+        raise ValueError(f"Validation protocol requires TABX {protocol_revision}, but MAICC pins {revision}")
+    dirty = subprocess.check_output(
+        ["git", "-C", str(repo), "status", "--porcelain", "--", "src/tabx"], text=True)
+    if dirty.strip():
+        raise ValueError("Validation requires the checked-in TABX source at the pinned revision")
+    return repo, revision
+
+
+class TABXRollout:
     def __init__(self, repo, bank_path, protocol, schema, limit, scaling=None):
         import src
 
-        repo = Path(repo).resolve()
-        revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-        if protocol["tabx_revision"] != revision:
-            raise ValueError(f"Validation requires TABX revision {protocol['tabx_revision']}, found {revision}")
-        dirty = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--", "src/tabx"], text=True)
-        if dirty.strip():
-            raise ValueError("Validation requires the checked-in TABX source at the pinned revision")
-        src.__path__.append(str(repo / "src"))
+        repo, revision = tabx_source(repo, protocol["tabx_revision"])
+        source = str(repo / "src")
+        if source not in src.__path__:
+            src.__path__.insert(0, source)
 
         import jax
         import jax.numpy as jnp
         from src.tabx.constants import UnitAction
-        from src.tabx.eval_task import load_heuristic_params
         from src.tabx.heuristic_policy import LastVisibleTarget, heuristic_policy
-        from src.tabx.sample_task import build_batched_env_params_from_tasks, load_task_bank, task_ids
-        from src.tabx.tabx import TABX
+        from src.tabx.heuristic_policy import algorithm, utils as heuristic_utils
+        from src.tabx import tabx as environment
 
         self.jax, self.jnp = jax, jnp
         self.idle = UnitAction.IDLE
         self.empty_target = LastVisibleTarget
-        bank = load_task_bank(bank_path)
-        by_id = dict(zip(task_ids(bank["tasks"]), bank["tasks"]))
-        selected = sorted({case["task"] for case in protocol["lineups"]})
-        layout = bank["manifest"]["schema"]
-        n_agents, obs_dim, action_dim = schema
-        params, env_config = build_batched_env_params_from_tasks(
-            [by_id[task] for task in selected], physics=protocol["physics"],
-            heuristic=protocol["enemy_policy"], max_n_ally=n_agents,
-            max_n_enemy=layout["max_n_enemy"], max_n_zone=layout["max_n_zone"])
-        self.params = {task: jax.tree.map(lambda value: value[i], params) for i, task in enumerate(selected)}
-        self.env = TABX(cfg=env_config, max_episode_steps=limit)
+        modules = {
+            "environment_module": Path(environment.__file__).resolve(),
+            "heuristic_module": Path(algorithm.__file__).resolve(),
+            "heuristic_loader": Path(heuristic_utils.__file__).resolve(),
+        }
+        if any(not path.is_relative_to(repo / "src" / "tabx") for path in modules.values()):
+            raise ValueError(f"TABX imports did not resolve inside {repo}: {modules}")
+
+        selected = {case["task"] for case in protocol["lineups"]}
+        self.params, env_config = load_task_params(bank_path, selected, protocol["physics"])
+        self.env = environment.TABX(cfg=env_config, max_episode_steps=limit)
         self.allies = tuple(self.env.ally_keys)
         self.enemies = tuple(self.env.enemy_keys)
         first = self.allies[0]
-        if self.env.observation_spaces[first].shape != (obs_dim,) or self.env.action_spaces[first].n != action_dim:
-            raise ValueError("Validation environment shape does not match the offline records")
+        obs_dim, = self.env.observation_spaces[first].shape
+        actual = (len(self.allies), obs_dim, self.env.action_spaces[first].n)
+        if actual != (10, 378, 8) or actual != schema:
+            raise ValueError(f"TABX evaluation schema {actual} must match (10, 378, 8) and offline records {schema}")
         self.reset_fn = jax.jit(self.env.reset)
         self.step_fn = jax.jit(self.env.step)
         self.avail_fn = jax.jit(self.env.get_avail_actions)
@@ -93,7 +116,15 @@ class AnyTABX:
         policy_names.update(case["policy_tier"] for case in protocol["lineups"] if case["policy_tier"])
         if any(case["focal_policy"] == "expert" for case in protocol["lineups"]):
             policy_names.add("expert")
-        self.lookups = {name: load_heuristic_params(name) for name in sorted(policy_names)}
+        self.lookups = {name: heuristic_utils.load_heuristic_params_from_json(name)
+                        for name in sorted(policy_names)}
+        presets = modules["heuristic_loader"].parent / "parameters"
+        self.provenance = {
+            "checkout": str(repo),
+            "revision": revision,
+            **{name: str(path) for name, path in modules.items()},
+            "heuristic_presets": {name: str(presets / f"{name}.json") for name in self.lookups},
+        }
         self.scaling = scaling
         if scaling is not None and list(observation_layout(len(self.env.unit_keys), obs_dim)) != scaling["fields"]:
             raise ValueError("TABX evaluation observation fields do not match the train scales")
@@ -151,6 +182,7 @@ def load_protocol(path, n_agents, limit):
     seen = set()
     paired = {}
     for case in protocol["lineups"]:
+        case["task"] = str(case["task"])
         focal = case.setdefault("focal_policy", "maicc")
         key = (case["task"], case["lineup"], focal, case["online_memory"])
         seen_lineup = case.get("teammate_lineup_seen")

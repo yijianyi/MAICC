@@ -18,7 +18,7 @@ import yaml
 
 from src.utils.logging import Logger, get_logger
 from .data import Records, digest, fit_observation_scale
-from .evaluate import AnyTABX, load_protocol, rollouts, validate_actions
+from .evaluate import TABXRollout, load_protocol, rollouts, validate_actions
 from .memory import Memory, retrieval_preflight
 from .metrics import append_json
 from .model import TABXAgent
@@ -36,7 +36,8 @@ def arguments():
     parser.add_argument("--action-labels", choices=("behavior", "reference"), default="behavior")
     parser.add_argument("--task-bank", type=Path)
     parser.add_argument("--validation-protocol", type=Path)
-    parser.add_argument("--tabx-repo", type=Path)
+    parser.add_argument("--tabx-repo", type=Path, default=Path(__file__).resolve().parents[2] / "TABX",
+                        help="TABX checkout matching the MAICC gitlink (default: repository TABX submodule)")
     parser.add_argument("--results", type=Path, default=Path("results/tabx_maicc"))
     parser.add_argument("--index-root", type=Path)
     parser.add_argument("--seed", type=int, required=True)
@@ -61,8 +62,8 @@ def arguments():
     if args.encoder_checkpoint and (args.em_updates or not args.dt_updates):
         parser.error("--encoder-checkpoint initializes a DT-only training run")
     if (args.dt_updates or args.evaluate_checkpoint) and not (
-            args.task_bank and args.validation_protocol and args.tabx_repo):
-        parser.error("DT requires --task-bank, --validation-protocol and --tabx-repo")
+            args.task_bank and args.validation_protocol):
+        parser.error("DT and online evaluation require --task-bank and --validation-protocol")
     return args
 
 
@@ -152,7 +153,7 @@ def experiment(args, device, rank, world):
         if rank == 0:
             # Keep training GPU memory measurements and JAX's allocator independent.
             os.environ.setdefault("JAX_PLATFORMS", "cpu")
-            env = AnyTABX(args.tabx_repo, args.task_bank, protocol, train.schema, config["episode_limit"], scaling[0])
+            env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema, config["episode_limit"], scaling[0])
 
     metadata = {
         "semantics_version": 2, "config": config, "schema": train.schema, "train_version": train.version,
@@ -162,10 +163,14 @@ def experiment(args, device, rank, world):
         "reward": {"mode": "shared_team_0", "offline": "reward_team[:,0]", "eval": "TABX.step rewards[0]",
                    "return": "sum of undiscounted team rewards", "timeout": "TABX truncation or runner cap"},
         "action_labels": args.action_labels, "index_version": None,
+        "tabx_source": env.provenance if env is not None else None,
     }
     if rank == 0:
         run_dir.mkdir(parents=True, exist_ok=False)
         logger.console_logger.info("TABX MAICC run directory %s", run_dir)
+        if env is not None:
+            logger.console_logger.info("TABX environment %s at %s",
+                                       env.provenance["environment_module"], env.provenance["revision"])
         if args.tensorboard:
             logger.setup_tb(str(run_dir / "tensorboard"))
         logger.setup_jsonl(run_dir / "curves.jsonl", history=5)

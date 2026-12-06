@@ -37,7 +37,7 @@ bash sc2v2_train.sh
 ## TABX MAICC
 
 The TABX entry point uses the original MAICC CEM/DEM and DT objectives with
-TABX env-centric records and the AnyTABX rollout environment. The first-round
+TABX env-centric records and the pinned TABX submodule for rollouts. The first-round
 [configuration](src/config/algs/MAICC_TABX.yaml) uses width 64, eight layers,
 eight heads, two retrieved episodes, a 512-step cap, and 32 episodes per
 optimizer update across all ranks. The observation MLP stays at width 64.
@@ -49,9 +49,17 @@ Only live, valid labels count, and the loss sums the per-slot global averages.
 
 ### Inputs and launch
 
-Use Python 3.10+, PyTorch 2.7, Transformers 4.46.3, NumPy, PyYAML, and
-FAISS (for example, `faiss-cpu==1.10.0`). Install the dependencies of the
-AnyTABX checkout used for validation in the same Python environment. Keep
+Use Python 3.10, PyTorch 2.7, Transformers 4.46.3, NumPy, PyYAML, and
+FAISS (for example, `faiss-cpu==1.10.0`). Install the TABX runtime
+dependencies in the same Python environment and initialize the pinned
+checkout for DT training and online evaluation. Python 3.10 matches
+`TABX/.python-version` and supports the pinned source's dataclass defaults.
+
+```bash
+git submodule update --init --recursive -- TABX
+```
+
+Keep
 separate, fixed lists of train and validation record directories. The loader
 uses `reset`, `episode_id`, `done`, and `truncation` to recover original
 episodes and drops a trailing fragment shorter than the cap. Only live team-0
@@ -66,12 +74,14 @@ online and leave invisible and empty zero entries at zero. TABX heuristics
 receive the raw environment observations.
 
 Supply a JSON validation protocol with these fields. The values below illustrate
-the schema. Replace the task ID, revision, and historical length with verified
-values from the evaluation task bank and the reference-policy run.
+the schema. Use task IDs from `1106_tasks_merged_multiagent.json` and
+lengths measured by the reference policy at the recorded TABX revision. The
+task bank declares 10 ally slots, 10 enemy slots and 10 zone slots, producing
+378 observation features and 8 actions per unit.
 
 ```json
 {
-  "tabx_revision": "<AnyTABX commit used to measure reference lengths>",
+  "tabx_revision": "f218a29009d53059cccb0c44ce358ef2ccc3d249",
   "episode_limit": 512,
   "physics": "default",
   "reference_policy": "advanced",
@@ -88,8 +98,11 @@ values from the evaluation task bank and the reference-policy run.
 ```
 
 Set `reference_lengths` from historical reference-policy rollouts using the
-same TABX revision, physics, and 512-step cap. For example, use each task's
-historical median and fix the group threshold before the first MAICC run.
+same TABX revision, physics, and 512-step cap. At `f218a29`, TABX awards
+the terminal win by team HP ratio, including pure timeouts. Remeasure
+AnyTABX reference lengths and win rates under the pinned environment before
+using them for comparison. Use each task's historical median and fix the
+group threshold before the first MAICC run.
 A lineup's ordered seeds define its adaptation sequence. Online memory is
 cleared at each lineup boundary and follows the original `k`-episode warm-up
 and offline/online mixture. MAICC uses the original soft-policy decay by
@@ -104,9 +117,14 @@ torchrun --standalone --nproc-per-node=4 -m src.tabx_maicc \
   --seed 0 --em-updates "${EM_UPDATES}" --dt-updates "${DT_UPDATES}" \
   --train-records /path/to/train-records \
   --validation-records /path/to/fixed-validation-records \
-  --tabx-repo /path/to/AnyTABX --task-bank /path/to/tasks.json \
+  --task-bank /path/to/1106_tasks_merged_multiagent.json \
   --validation-protocol /path/to/validation.json
 ```
+
+DT and online evaluation verify that the TABX checkout matches the
+MAICC gitlink and the protocol's `tabx_revision`. By default they load
+`MAICC/TABX/`. An explicit `--tabx-repo` must point to a checkout of the
+same revision. CEM/DEM-only training can run before initializing TABX.
 
 Use `python -m src.tabx_maicc` for one device. The update counts are explicit
 per phase. Use `--encoder-checkpoint` with `--dt-updates` to start DT from a
@@ -128,7 +146,9 @@ A future width-128 control only changes `n_embd` in the config. A future
 ### Outputs
 
 Each run records the config, data splits and versions, seed, validation protocol,
-and reward convention. Checkpoints and run directories include model width,
+and reward convention. DT and online evaluation record the TABX checkout,
+revision, imported environment and heuristic modules, and preset paths in
+`run.json`. Checkpoints and run directories include model width,
 depth, head count, and `k`. The shared offline index uses the frozen encoder,
 train split, observation scales, and episode cap as its version key. DT checkpoints record that
 version, so a change to `k` can reuse the index and a change to width gets an
