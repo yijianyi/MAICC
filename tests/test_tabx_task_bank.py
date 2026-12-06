@@ -8,7 +8,7 @@ import unittest
 
 import numpy as np
 
-from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, tabx_source
+from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, load_protocol, summarize, tabx_source
 
 
 REPO = MAICC_ROOT / "TABX"
@@ -40,8 +40,8 @@ class TABXTaskBankTest(unittest.TestCase):
             "manifest": {"schema": {"max_n_ally": 10, "max_n_enemy": 10, "max_n_zone": 10}},
             "tasks": [{"task_id": "unused"}, {"task_id": "42", "scenario": scenario, "zone_scenario": zones}],
         }
-        protocol = {"tabx_revision": REVISION, "enemy_policy": "novice", "physics": "default",
-                    "lineups": [{"task": "42", "focal_policy": "expert", "policy_tier": None}]}
+        protocol = {"tabx_revision": REVISION, "physics": "default",
+                    "tasks": [{"task": "42", "seeds": [101, 102, 103, 104]}]}
         with TemporaryDirectory() as temp:
             path = Path(temp) / "tasks.json"
             path.write_text(json.dumps(bank))
@@ -54,7 +54,32 @@ class TABXTaskBankTest(unittest.TestCase):
         self.assertTrue(np.all(np.asarray(loaded["zone_scenario"].zone_type) == 0))
         self.assertEqual(rollout.provenance["revision"], REVISION)
         self.assertEqual(Path(rollout.provenance["environment_module"]), REPO / "src/tabx/tabx.py")
-        self.assertIn("expert", rollout.provenance["heuristic_presets"])
+        self.assertEqual(rollout.enemy_policy, "medium")
+        self.assertEqual(set(rollout.provenance["heuristic_presets"]), {"medium"})
+
+
+class TABXEvaluationProtocolTest(unittest.TestCase):
+    def test_protocol_preserves_ordered_seed_groups(self):
+        protocol = {"tabx_revision": REVISION, "physics": "default",
+                    "tasks": [{"task": 42, "seeds": [103, 101, 104, 102]}]}
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "eval.json"
+            path.write_text(json.dumps(protocol))
+            self.assertEqual(load_protocol(path)["tasks"], [{"task": "42", "seeds": [103, 101, 104, 102]}])
+            with self.assertRaisesRegex(ValueError, "Invalid or duplicate evaluation task"):
+                protocol["tasks"].append({"task": "42", "seeds": [101]})
+                path.write_text(json.dumps(protocol))
+                load_protocol(path)
+
+    def test_summary_counts_terminal_wins_at_timeout(self):
+        rows = [{"task": "42", "win": True, "timeout": True},
+                {"task": "42", "win": False, "timeout": False},
+                {"task": "11", "win": True, "timeout": False}]
+        self.assertEqual(summarize(rows), {
+            "wins": 2, "episodes": 3, "win_rate": 2 / 3,
+            "by_task": {"42": {"wins": 1, "episodes": 2, "win_rate": .5},
+                        "11": {"wins": 1, "episodes": 1, "win_rate": 1}},
+        })
 
 
 if __name__ == "__main__":

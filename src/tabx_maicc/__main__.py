@@ -2,7 +2,6 @@
 
 import argparse
 from datetime import timedelta
-from hashlib import sha256
 import json
 import logging
 import os
@@ -18,7 +17,8 @@ import yaml
 
 from src.utils.logging import Logger, get_logger
 from .data import Records, digest, fit_observation_scale
-from .evaluate import TABXRollout, load_protocol, rollouts, validate_actions
+from .evaluate import TABXRollout, load_protocol, rollouts
+from .h5_records import discover_h5_inputs, file_digest, verify_h5_shard
 from .memory import Memory, retrieval_preflight
 from .metrics import append_json
 from .model import TABXAgent
@@ -30,49 +30,47 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/algs/MAICC_TABX.y
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path, help="Training config (defaults to MAICC_TABX.yaml)")
     parser.add_argument("--train-records", type=Path, nargs="+", required=True)
-    parser.add_argument("--validation-records", type=Path, nargs="+", required=True)
-    parser.add_argument("--action-labels", choices=("behavior", "reference"), default="behavior")
+    parser.add_argument("--validation-records", type=Path, nargs="+")
+    parser.add_argument("--action-labels", choices=("behavior", "reference"))
     parser.add_argument("--task-bank", type=Path)
-    parser.add_argument("--validation-protocol", type=Path)
+    parser.add_argument("--eval-protocol", type=Path)
     parser.add_argument("--tabx-repo", type=Path, default=Path(__file__).resolve().parents[2] / "TABX",
                         help="TABX checkout matching the MAICC gitlink (default: repository TABX submodule)")
     parser.add_argument("--results", type=Path, default=Path("results/tabx_maicc"))
     parser.add_argument("--index-root", type=Path)
-    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--em-updates", type=int, default=0)
     parser.add_argument("--dt-updates", type=int, default=0)
     parser.add_argument("--encoder-checkpoint", type=Path)
     parser.add_argument("--evaluate-checkpoint", type=Path)
     parser.add_argument("--tensorboard", action="store_true")
-    parser.add_argument("--legacy-smoke", action="store_true", help="Evaluate old weights with the corrected pipeline for smoke testing")
     args = parser.parse_args()
-    if min(args.em_updates, args.dt_updates, args.seed) < 0:
-        parser.error("Training budgets and seed must be nonnegative")
-    if not (args.em_updates or args.dt_updates or args.evaluate_checkpoint):
-        parser.error("Set --em-updates, --dt-updates or --evaluate-checkpoint")
-    if args.legacy_smoke and not args.evaluate_checkpoint:
-        parser.error("--legacy-smoke requires --evaluate-checkpoint")
-    if args.evaluate_checkpoint and (args.em_updates or args.dt_updates or args.encoder_checkpoint):
-        parser.error("--evaluate-checkpoint is an evaluation-only run")
-    if args.dt_updates and not (args.em_updates or args.encoder_checkpoint):
-        parser.error("DT needs --em-updates or --encoder-checkpoint")
-    if args.encoder_checkpoint and (args.em_updates or not args.dt_updates):
-        parser.error("--encoder-checkpoint initializes a DT-only training run")
-    if (args.dt_updates or args.evaluate_checkpoint) and not (
-            args.task_bank and args.validation_protocol):
-        parser.error("DT and online evaluation require --task-bank and --validation-protocol")
+    if args.evaluate_checkpoint:
+        if args.em_updates or args.dt_updates or args.encoder_checkpoint:
+            parser.error("--evaluate-checkpoint is an evaluation-only run")
+        if not (args.task_bank and args.eval_protocol):
+            parser.error("Evaluation requires --task-bank and --eval-protocol")
+        if any(value is not None for value in (args.config, args.seed, args.action_labels, args.validation_records)):
+            parser.error("Evaluation uses checkpoint config, seed and labels and takes no --validation-records")
+        if int(os.environ.get("WORLD_SIZE", 1)) != 1:
+            parser.error("Run --evaluate-checkpoint in a single process")
+    else:
+        if min(args.em_updates, args.dt_updates) < 0 or args.seed is None or args.seed < 0:
+            parser.error("Training requires nonnegative update budgets and --seed")
+        if not (args.em_updates or args.dt_updates):
+            parser.error("Training requires --em-updates or --dt-updates")
+        if not args.validation_records:
+            parser.error("Training requires --validation-records")
+        if args.task_bank or args.eval_protocol:
+            parser.error("--task-bank and --eval-protocol are for --evaluate-checkpoint")
+        if args.dt_updates and not (args.em_updates or args.encoder_checkpoint):
+            parser.error("DT needs --em-updates or --encoder-checkpoint")
+        if args.encoder_checkpoint and (args.em_updates or not args.dt_updates):
+            parser.error("--encoder-checkpoint initializes a DT-only training run")
     return args
-
-
-def file_digest(path):
-    with path.open("rb") as stream:
-        result = sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(chunk)
-    return result.hexdigest()
 
 
 def initialize(device_name):
@@ -100,18 +98,78 @@ def check_model(checkpoint, schema, config):
         raise ValueError("Checkpoint and current data/model/reward schema do not match")
 
 
+def write_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, default=str) + "\n")
+    temporary.replace(path)
+
+
+def start_run(args, config, rank, world):
+    token = [uuid4().hex[:10] if rank == 0 else None]
+    if world > 1:
+        dist.broadcast_object_list(token)
+    run_dir = (args.results / f"width-{config['n_embd']}_layers-{config['n_layer']}_heads-{config['n_head']}"
+               / f"k-{config['k']}" / f"seed-{config['seed']}-{token[0]}").resolve()
+    logger = Logger(get_logger())
+    logger.console_logger.setLevel(logging.INFO)
+    if rank == 0:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        logger.console_logger.info("TABX MAICC run directory %s", run_dir)
+        if args.tensorboard:
+            logger.setup_tb(str(run_dir / "tensorboard"))
+        logger.setup_jsonl(run_dir / "curves.jsonl", history=5)
+    return run_dir, logger
+
+
 def main():
     args = arguments()
     device, rank, world = initialize(args.device)
     try:
-        experiment(args, device, rank, world)
+        if args.evaluate_checkpoint:
+            evaluate_checkpoint(args, device)
+        else:
+            train_offline(args, device, rank, world)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
-def experiment(args, device, rank, world):
-    config = yaml.safe_load(DEFAULT_CONFIG.read_text()) | yaml.safe_load(args.config.read_text())
+def training_records(args, limit, labels, rank, world):
+    verified_h5 = None
+    if world > 1:
+        preflight = [(None, None)]
+        if rank == 0:
+            try:
+                shards = discover_h5_inputs([*args.train_records, *args.validation_records])
+                preflight[0] = ({path: verify_h5_shard(shards[path]) for path in sorted(shards)}, None)
+            except (OSError, ValueError) as exc:
+                preflight[0] = (None, str(exc))
+        dist.broadcast_object_list(preflight)
+        verified_h5, failure = preflight[0]
+        if failure is not None:
+            raise ValueError(f"Training HDF5 verification failed: {failure}")
+
+    failure = None
+    try:
+        train = Records(args.train_records, limit, labels, verified_h5=verified_h5)
+        validation = Records(args.validation_records, limit, labels, schema=train.schema, verified_h5=verified_h5)
+    except (OSError, ValueError) as exc:
+        if world == 1:
+            raise
+        failure = str(exc)
+    if world > 1:
+        # A rank may need to re-verify a shard if its local file state differs.
+        failures = [None] * world
+        dist.all_gather_object(failures, failure)
+        for peer, message in enumerate(failures):
+            if message is not None:
+                raise ValueError(f"Training data load failed on rank {peer}: {message}")
+    return train, validation
+
+
+def train_offline(args, device, rank, world):
+    config_path = args.config or DEFAULT_CONFIG
+    config = yaml.safe_load(DEFAULT_CONFIG.read_text()) | yaml.safe_load(config_path.read_text())
     config["seed"] = args.seed
     positive = ("n_embd", "n_layer", "n_head", "hidden_dim", "episode_limit", "batch_episodes",
                 "microbatch_episodes", "index_batch_episodes", "validation_interval", "checkpoint_interval",
@@ -122,16 +180,19 @@ def experiment(args, device, rank, world):
             or config["exclude_query_episode"] not in (None, True, False)
             or (config["dt_microbatch_queries"] is not None and config["dt_microbatch_queries"] <= 0)
             or (config.get("grad_norm_clip") is not None and config["grad_norm_clip"] <= 0)):
-        raise ValueError(f"Invalid TABX MAICC configuration: {args.config}")
+        raise ValueError(f"Invalid TABX MAICC configuration: {config_path}")
 
     np.random.seed(args.seed)
     th.manual_seed(args.seed)
     random.seed(args.seed)
-    train = Records(args.train_records, config["episode_limit"], args.action_labels)
-    validation = Records(args.validation_records, config["episode_limit"], args.action_labels, schema=train.schema)
+    labels = args.action_labels or "behavior"
+    train, validation = training_records(args, config["episode_limit"], labels, rank, world)
     overlap = set(train.records) & set(validation.records)
     if overlap:
         raise ValueError(f"Train and validation splits share original TABX records: {sorted(overlap)[:5]}")
+    overlap = train.episode_keys & validation.episode_keys
+    if overlap:
+        raise ValueError(f"Train and validation splits share original TABX episodes: {sorted(overlap)[:5]}")
     scaling = [fit_observation_scale(train) if rank == 0 and config["normalize_observations"] else None]
     if world > 1:
         dist.broadcast_object_list(scaling)
@@ -140,55 +201,28 @@ def experiment(args, device, rank, world):
     model = TABXAgent(config, train.schema).to(device)
     th.manual_seed(args.seed + rank)
 
-    token = [uuid4().hex[:10] if rank == 0 else None]
-    if world > 1:
-        dist.broadcast_object_list(token)
-    run_dir = (args.results / f"width-{config['n_embd']}_layers-{config['n_layer']}_heads-{config['n_head']}"
-               / f"k-{config['k']}" / f"seed-{args.seed}-{token[0]}").resolve()
-    logger = Logger(get_logger())
-    logger.console_logger.setLevel(logging.INFO)
-    protocol, env = None, None
-    if args.dt_updates or args.evaluate_checkpoint:
-        protocol = load_protocol(args.validation_protocol, train.schema[0], config["episode_limit"])
-        if rank == 0:
-            # Keep training GPU memory measurements and JAX's allocator independent.
-            os.environ.setdefault("JAX_PLATFORMS", "cpu")
-            env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema, config["episode_limit"], scaling[0])
-
+    run_dir, logger = start_run(args, config, rank, world)
     metadata = {
         "semantics_version": 2, "config": config, "schema": train.schema, "train_version": train.version,
-        "encoder_data_version": train.encoder_version,
-        "validation_version": validation.version, "validation_protocol_version": digest(protocol) if protocol else None,
-        "task_bank_sha256": file_digest(args.task_bank) if args.task_bank and rank == 0 else None,
-        "reward": {"mode": "shared_team_0", "offline": "reward_team[:,0]", "eval": "TABX.step rewards[0]",
-                   "return": "sum of undiscounted team rewards", "timeout": "TABX truncation or runner cap"},
-        "action_labels": args.action_labels, "index_version": None,
-        "tabx_source": env.provenance if env is not None else None,
+        "encoder_data_version": train.encoder_version, "validation_version": validation.version,
+        "reward": {"mode": "shared_team_0", "offline": "reward_team[:,0]",
+                   "return": "sum of undiscounted team rewards"},
+        "action_labels": labels, "index_version": None,
     }
+    run = {**metadata, "mode": "train", "arguments": vars(args), "world_size": world, "command": sys.argv}
     if rank == 0:
-        run_dir.mkdir(parents=True, exist_ok=False)
-        logger.console_logger.info("TABX MAICC run directory %s", run_dir)
-        if env is not None:
-            logger.console_logger.info("TABX environment %s at %s",
-                                       env.provenance["environment_module"], env.provenance["revision"])
-        if args.tensorboard:
-            logger.setup_tb(str(run_dir / "tensorboard"))
-        logger.setup_jsonl(run_dir / "curves.jsonl", history=5)
         for kind, split in (("train", train), ("validation", validation)):
             for bucket, counts in split.metadata["buckets"].items():
                 for counter, value in counts.items():
                     logger.log_stat(f"data/{kind}/{bucket}/{counter}", value, 0)
-        for name, value in {
-            "run": {**metadata, "arguments": vars(args), "world_size": world, "command": sys.argv},
-            "train_split": train.metadata, "validation_split": validation.metadata,
-            "validation_protocol": protocol,
-        }.items():
-            (run_dir / f"{name}.json").write_text(json.dumps(value, indent=2, default=str) + "\n")
+            write_json(run_dir / f"{kind}_split.json", split.metadata)
+        write_json(run_dir / "run.json", run)
 
+    em_checkpoint = None
     if args.em_updates:
-        run_training(model, train, validation, None, None, None, config, "em", args.em_updates,
-                     run_dir / "em", logger, device, rank, world, dict(metadata, stage="em"))
-    if not (args.dt_updates or args.evaluate_checkpoint):
+        em_checkpoint = run_training(model, train, validation, None, config, "em", args.em_updates,
+                                     run_dir / "em", logger, device, rank, world, dict(metadata, stage="em"))
+    if not args.dt_updates:
         return
 
     if args.encoder_checkpoint:
@@ -202,69 +236,95 @@ def experiment(args, device, rank, world):
         missing, unexpected = model.load_state_dict(encoder, strict=False)
         if unexpected or any(not key.startswith("DT") for key in missing):
             raise ValueError("Incomplete MAICC encoder checkpoint")
-    if args.evaluate_checkpoint:
-        state = load_checkpoint(args.evaluate_checkpoint)
-        check_model(state, train.schema, config)
-        if state["stage"] != "dt" or state["config"]["k"] != config["k"]:
-            raise ValueError("Evaluation requires a matching DT checkpoint")
-        if not args.legacy_smoke and (state.get("semantics_version") != 2
-                or state["config"]["observation_scaling"] != config["observation_scaling"]
-                or state["train_version"] != train.version or
-                state["action_labels"] != args.action_labels
-                or state["validation_version"] != validation.version
-                or state["validation_protocol_version"] != metadata["validation_protocol_version"]
-                or (rank == 0 and state["task_bank_sha256"] != metadata["task_bank_sha256"])):
-            raise ValueError("Evaluation checkpoint does not match the configured DT or train split")
-        model.load_state_dict(state["model"])
-
     model.eval()
-    memory = Memory(model, train, config, args.index_root or args.results / "indices", device)
-    if args.evaluate_checkpoint and not args.legacy_smoke and state["index_version"] != memory.version:
-        raise ValueError("Checkpoint index version does not match the current frozen encoder or data")
+    index_root = (args.index_root or args.results / "indices").resolve()
+    memory = Memory(model, train, config, index_root, device)
     if rank == 0:
         logger.console_logger.info("Opening/building DEM index %s", memory.path)
         memory.build(model)
     if world > 1:
         dist.barrier()
     memory.open()
-    metadata["index_version"] = memory.version
-    if args.dt_updates:
-        preflight = [retrieval_preflight(model, memory, config) if rank == 0 else None]
-        if world > 1:
-            dist.broadcast_object_list(preflight)
-        report = preflight[0]
-        hit = report["metrics"].get("self_supervised_action_hits", 0) > 0
-        config["exclude_query_episode"] = hit or config["exclude_query_episode"] is True
-        if rank == 0:
-            report.update(index_version=memory.version, exclude_query_episode=config["exclude_query_episode"])
-            append_json(run_dir / "retrieval_preflight.jsonl", report)
-            logger.console_logger.info("Unfiltered same-unit hit rate %.4f; exclude query episode=%s",
-                                       report["metrics"].get("self_supervised_action_query_ratio", 0),
-                                       config["exclude_query_episode"])
-    encoder_source = args.encoder_checkpoint or (run_dir / "em" / "checkpoints" / f"{args.em_updates:08d}.pt"
-                                                if args.em_updates else args.evaluate_checkpoint)
+    metadata.update(index_version=memory.version, index_root=str(index_root))
+    preflight = [retrieval_preflight(model, memory, config) if rank == 0 else None]
+    if world > 1:
+        dist.broadcast_object_list(preflight)
+    report = preflight[0]
+    hit = report["metrics"].get("self_supervised_action_hits", 0) > 0
+    config["exclude_query_episode"] = hit or config["exclude_query_episode"] is True
     if rank == 0:
-        run_file = run_dir / "run.json"
-        run = json.loads(run_file.read_text())
-        run.update(config=config, index_version=memory.version, index_path=str(memory.path.resolve()),
-                   index_encoder_source=str(encoder_source))
-        run_file.write_text(json.dumps(run, indent=2) + "\n")
+        report.update(index_version=memory.version, exclude_query_episode=config["exclude_query_episode"])
+        append_json(run_dir / "retrieval_preflight.jsonl", report)
+        logger.console_logger.info("Unfiltered same-unit hit rate %.4f; exclude query episode=%s",
+                                   report["metrics"].get("self_supervised_action_query_ratio", 0),
+                                   config["exclude_query_episode"])
+        encoder_source = args.encoder_checkpoint or em_checkpoint
+        run.update(config=config, index_version=memory.version, index_root=str(index_root),
+                   index_path=str(memory.path), index_encoder_source=str(encoder_source))
+        write_json(run_dir / "run.json", run)
         append_json(run_dir / "index.jsonl", dict(optimizer_step=0, index_version=memory.version,
                                                 candidates=memory.counts(), encoder_source=str(encoder_source)))
         for bucket, values in memory.counts().items():
             logger.log_stat(f"index/{bucket}/valid_candidates", values["candidates"], 0)
-    if args.dt_updates:
-        run_training(model, train, validation, memory, env, protocol, config, "dt", args.dt_updates,
-                     run_dir / "dt", logger, device, rank, world, dict(metadata, stage="dt"))
-    if args.evaluate_checkpoint and rank == 0:
-        step = state["state"]["optimizer_step"]
-        metrics = validate_actions(model, validation, memory, config, device)
-        metrics.log(logger, "validation", step)
-        summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
-                                                args.evaluate_checkpoint.resolve(), step, run_dir)
-        append_json(run_dir / "validation.jsonl", dict(optimizer_step=step, checkpoint=str(args.evaluate_checkpoint),
-                    index_version=memory.version, offline=metrics.scalars(), win_rates=summary, latency=latency,
-                    retrieval=retrieval.scalars()))
+
+    final_checkpoint = run_training(model, train, validation, memory, config, "dt", args.dt_updates,
+                                    run_dir / "dt", logger, device, rank, world, dict(metadata, stage="dt"))
+    if rank == 0:
+        run["final_checkpoint"] = str(final_checkpoint)
+        write_json(run_dir / "run.json", run)
+        logger.console_logger.info("Final DT checkpoint %s", final_checkpoint)
+
+
+def evaluate_checkpoint(args, device):
+    checkpoint_path = args.evaluate_checkpoint.resolve()
+    state = load_checkpoint(checkpoint_path)
+    if state.get("semantics_version") != 2 or state["stage"] != "dt" or not state.get("index_version"):
+        raise ValueError("Evaluation requires a DT checkpoint with a saved DEM index version")
+    config = state["config"]
+    labels = state["action_labels"]
+    train = Records(args.train_records, config["episode_limit"], labels)
+    if tuple(state["schema"]) != train.schema or state["train_version"] != train.version:
+        raise ValueError("Evaluation requires the checkpoint's training records and model schema")
+    train.observation_scale = config["observation_scaling"]
+
+    model = TABXAgent(config, train.schema).to(device)
+    model.load_state_dict(state["model"])
+    model.eval()
+    index_root = args.index_root or Path(state.get("index_root", args.results / "indices"))
+    memory = Memory(model, train, config, index_root, device)
+    if state["index_version"] != memory.version:
+        raise ValueError("Checkpoint index version does not match its frozen encoder or training data")
+
+    protocol = load_protocol(args.eval_protocol)
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema,
+                      config["episode_limit"], train.observation_scale)
+    run_dir, logger = start_run(args, config, rank=0, world=1)
+    logger.console_logger.info("TABX environment %s at %s, enemy policy %s",
+                               env.provenance["environment_module"], env.provenance["revision"], env.enemy_policy)
+    logger.console_logger.info("Opening/building DEM index %s", memory.path)
+    memory.build(model)
+    memory.open()
+    metadata = {
+        "mode": "evaluation", "checkpoint": str(checkpoint_path), "optimizer_step": state["state"]["optimizer_step"],
+        "config": config, "schema": train.schema, "train_version": train.version, "action_labels": labels,
+        "index_version": memory.version, "index_path": str(memory.path.resolve()), "enemy_policy": env.enemy_policy,
+        "task_bank_sha256": file_digest(args.task_bank), "eval_protocol_version": digest(protocol),
+        "tabx_revision": env.provenance["revision"], "tabx_source": env.provenance,
+    }
+    write_json(run_dir / "run.json", {**metadata, "arguments": vars(args), "command": sys.argv})
+    write_json(run_dir / "eval_protocol.json", protocol)
+
+    step = state["state"]["optimizer_step"]
+    summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
+                                           checkpoint_path, step, run_dir)
+    write_json(run_dir / "eval_summary.json", {
+        **summary, "checkpoint": str(checkpoint_path), "enemy_policy": env.enemy_policy,
+        "latency": latency, "retrieval": retrieval.scalars(),
+    })
+    logger.log_stat("eval/win_rate", summary["win_rate"], step)
+    logger.console_logger.info("MAICC vs TABX Medium: %d/%d wins (%.2f%%)",
+                               summary["wins"], summary["episodes"], 100 * summary["win_rate"])
 
 
 if __name__ == "__main__":

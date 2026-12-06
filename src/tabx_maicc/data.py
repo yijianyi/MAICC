@@ -1,4 +1,4 @@
-"""Read TABX env-centric records as complete, capped episodes."""
+"""Read TABX NPY records and HDF5 shards as complete, capped episodes."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -9,6 +9,11 @@ from pathlib import Path
 
 import numpy as np
 import torch as th
+
+from .h5_records import (
+    H5_SCHEMA, H5_TIMEOUT, H5Episode, discover_h5_inputs, read_h5_observations, scan_h5_shard,
+    verify_h5_shard,
+)
 
 
 BUCKETS = ("1-128", "129-256", "257-384", "385-512")
@@ -38,6 +43,7 @@ class Episode:
     stop: int
     columns: tuple
     length: int
+    h5: H5Episode | None = None
 
 
 @dataclass
@@ -60,8 +66,9 @@ class Trajectory:
 
 
 class Records:
-    def __init__(self, roots, episode_limit, action_labels, *, schema=None):
+    def __init__(self, roots, episode_limit, action_labels, *, schema=None, verified_h5=None):
         self.episodes = []
+        self.episode_keys = set()
         self.records = {}
         self.counts = Counter()
         self.transitions = np.zeros(4, dtype=np.int64)
@@ -70,13 +77,16 @@ class Records:
         self.teacher = action_labels == "reference"
         self.observation_scale = None
         self.schema = schema
-        paths = set()
-        for root in map(Path, roots):
-            if not root.is_dir():
-                raise ValueError(f"Record directory does not exist: {root}")
-            paths.update(p.parent.resolve() for p in root.rglob("obs_flat.npy"))
+        inputs = sorted({Path(path).resolve() for path in roots})
+        shards = discover_h5_inputs(inputs)
+        if shards and self.teacher:
+            raise ValueError("HDF5 input in this loader has no reference action labels. Use --action-labels behavior.")
+        paths = {p.parent.resolve() for root in inputs for p in root.rglob("obs_flat.npy")}
         for path in sorted(paths):
             self._read_record(path, episode_limit)
+        verified_h5 = verified_h5 or {}
+        for path in sorted(shards):
+            self._read_h5_shard(shards[path], episode_limit, verified_h5.get(path))
         self.episodes.sort(key=lambda episode: episode.key)
         if not self.episodes:
             raise ValueError(f"No complete TABX episodes in {roots}")
@@ -103,6 +113,49 @@ class Records:
         # Scanning a large split should leave no cached file descriptors behind.
         array.cache_clear()
 
+    def _check_schema(self, path, shape):
+        if self.schema is not None and self.schema != shape:
+            raise ValueError(f"Incompatible TABX schema {shape} at {path}, expected {self.schema}")
+        self.schema = shape
+
+    def _register_episode(self, key, task, path, start, alive, *, capped, h5=None):
+        columns = tuple(np.flatnonzero(alive.any(axis=0)))
+        if not columns:
+            self.counts["no_active_allies"] += 1
+            return
+        if key in self.episode_keys:
+            raise ValueError(f"Duplicate original episode {key}")
+        self.episode_keys.add(key)
+        length = len(alive)
+        self.episodes.append(Episode(key, task, path, start, start + length, columns, length, h5))
+        time_buckets = buckets(np.arange(1, length + 1))
+        action_counts = alive.sum(axis=1)
+        np.add.at(self.transitions, time_buckets, 1)
+        np.add.at(self.actions, time_buckets, action_counts)
+        self.steps[:length] += action_counts
+        self.counts["included"] += 1
+        self.counts["capped"] += int(capped)
+
+    def _read_h5_shard(self, shard, limit, verification):
+        if verification is None or not verification.matches(shard):
+            verify_h5_shard(shard)
+        task, tier, checkpoint_hash = shard.identity
+        collection = f"h5/{task}/{tier}/{checkpoint_hash}"
+        key = f"{collection}/{shard.sha256}"
+        if key in self.records:
+            raise ValueError(f"Duplicate original HDF5 shard {key}")
+        self._check_schema(shard.path, H5_SCHEMA)
+        self.records[key] = {
+            "path": str(shard.path),
+            "schema": H5_SCHEMA,
+            "format": "tabx-hdf5-2",
+            "metadata_sha256": digest(shard.metadata),
+            "files": {"shard": {"bytes": shard.size, "sha256": shard.sha256}},
+        }
+        for span, alive in scan_h5_shard(shard, limit):
+            self._register_episode(f"{collection}/seed-{span.seed}", task, shard.path, span.step_start, alive,
+                                   capped=len(alive) < span.source_length, h5=span)
+
     def _read_record(self, path, limit):
         meta = json.loads((path / "meta.json").read_text())
         task = str(meta["task_id"])
@@ -112,9 +165,7 @@ class Records:
         n_agents, obs_dim = array(path, "obs_flat").shape[1:]
         n_actions = int(meta["action_dim"])
         shape = (n_agents, obs_dim, n_actions)
-        if self.schema is not None and self.schema != shape:
-            raise ValueError(f"Incompatible TABX schema {shape} at {path}, expected {self.schema}")
-        self.schema = shape
+        self._check_schema(path, shape)
         names = set(ARRAYS) - (set() if self.teacher else {"actions_reference"})
         files = {name: path / f"{name}.npy" for name in sorted(names)}
         self.records[key] = {
@@ -143,45 +194,67 @@ class Records:
             stop = min(int(start) + limit, end)
             alive = array(path, "unit_is_alive")[start:stop, allies].astype(bool)
             alive &= array(path, "unit_team")[start:stop, allies] == 0
-            columns = tuple(np.flatnonzero(alive.any(axis=0)))
-            if not columns:
-                self.counts["no_active_allies"] += 1
-                continue
-            length = stop - int(start)
-            self.episodes.append(Episode(f"{key}#{int(ids[start])}@{start}", task, path, int(start), stop, columns, length))
-            time_buckets = buckets(np.arange(1, length + 1))
-            np.add.at(self.transitions, time_buckets, 1)
-            np.add.at(self.actions, time_buckets, alive.sum(axis=1))
-            self.steps[:length] += alive.sum(axis=1)
-            self.counts["included"] += 1
-            self.counts["capped"] += int(stop < end or (not len(endings) and length == limit))
+            capped = stop < end or (not len(endings) and len(alive) == limit)
+            self._register_episode(f"{key}#{int(ids[start])}@{start}", task, path, int(start), alive, capped=capped)
+
+    def read_observations(self, episode):
+        """Return unnormalized observations, active slots and the full unit-slot count."""
+        if episode.h5 is not None:
+            import h5py
+
+            with h5py.File(episode.path, "r") as data:
+                return read_h5_observations(data, episode.h5, episode.length, episode.columns)
+
+        slc = slice(episode.start, episode.stop)
+        path = episode.path
+        meta = record_meta(path)
+        allies = tuple(meta["unit_keys"].index(meta["ally_keys"][slot]) for slot in episode.columns)
+        obs = np.array(array(path, "obs_flat")[slc][:, episode.columns], dtype=np.float32)
+        alive = array(path, "unit_is_alive")[slc, allies].astype(bool)
+        alive &= array(path, "unit_team")[slc, allies] == 0
+        return obs, alive, len(meta["unit_keys"])
+
+    def _load_h5(self, episode):
+        import h5py
+
+        span = episode.h5
+        steps = slice(episode.start, episode.stop)
+        with h5py.File(episode.path, "r") as data:
+            obs, alive, _ = read_h5_observations(data, span, episode.length, episode.columns)
+            actions = data["transitions/actions"][steps, :, 0][:, episode.columns].astype(np.int64)
+            rewards = data["transitions/reward"][steps, 0].astype(np.float32)
+            done = bool(data["transitions/terminated"][episode.stop - 1, 0])
+        terminal = episode.length == span.source_length and done and span.end_reason != H5_TIMEOUT
+        return obs, actions, rewards, terminal, alive
 
     def load(self, i):
         ep = self.episodes[i]
-        slc = slice(ep.start, ep.stop)
-        path = ep.path
-        meta = record_meta(path)
-        allies = tuple(meta["unit_keys"].index(meta["ally_keys"][slot]) for slot in ep.columns)
-        obs = np.array(array(path, "obs_flat")[slc][:, ep.columns], dtype=np.float32)
-        preprocess_obs(obs, self.observation_scale)
-        alive = array(path, "unit_is_alive")[slc, allies].astype(bool)
-        alive &= array(path, "unit_team")[slc, allies] == 0
-        def read_actions(name):
-            actions = np.array(array(path, name)[slc][:, ep.columns], dtype=np.int64)
-            if np.any((actions[alive] < 0) | (actions[alive] >= self.schema[2])):
-                raise ValueError(f"{name} out of range in {ep.key}")
-            actions[~alive] = 0
-            return actions
+        targets = None
+        if ep.h5 is not None:
+            obs, actions, rewards, terminal, alive = self._load_h5(ep)
+            if not np.isfinite(rewards).all():
+                raise ValueError(f"Expected finite team reward in {ep.key}")
+        else:
+            obs, alive, _ = self.read_observations(ep)
+            slc = slice(ep.start, ep.stop)
+            path = ep.path
+            actions = np.array(array(path, "actions_behavior")[slc][:, ep.columns], dtype=np.int64)
+            if self.teacher:
+                targets = np.array(array(path, "actions_reference")[slc][:, ep.columns], dtype=np.int64)
+            team = array(path, "reward_team")[slc].reshape(ep.length, -1)
+            rewards = np.array(team[:, 0], dtype=np.float32)
+            if not np.isfinite(rewards).all() or not np.allclose(team, rewards[:, None], atol=1e-6):
+                raise ValueError(f"Expected shared finite team-0 reward in {ep.key}")
+            terminal = bool(array(path, "done")[ep.stop - 1]) and not bool(array(path, "truncation")[ep.stop - 1])
 
-        actions = read_actions("actions_behavior")
-        targets = read_actions("actions_reference") if self.teacher else None
-        team = array(path, "reward_team")[slc].reshape(ep.length, -1)
-        rewards = np.array(team[:, 0], dtype=np.float32)
-        if not np.isfinite(rewards).all() or not np.allclose(team, rewards[:, None], atol=1e-6):
-            raise ValueError(f"Expected shared finite team-0 reward in {ep.key}")
+        for name, values in (("actions_behavior", actions), ("actions_reference", targets)):
+            if values is not None:
+                if np.any((values[alive] < 0) | (values[alive] >= self.schema[2])):
+                    raise ValueError(f"{name} out of range in {ep.key}")
+                values[~alive] = 0
+        preprocess_obs(obs, self.observation_scale)
         terminated = np.zeros(ep.length, dtype=bool)
-        terminated[-1] = bool(array(path, "done")[ep.stop - 1]) and not bool(
-            array(path, "truncation")[ep.stop - 1])
+        terminated[-1] = terminal
         return Trajectory(obs, actions, rewards, terminated, alive, ep.columns, targets)
 
 
@@ -244,16 +317,12 @@ def fit_observation_scale(records):
     fields = None
     scale = np.zeros(records.schema[1], dtype=np.float32)
     for episode in records.episodes:
-        meta = record_meta(episode.path)
-        layout = observation_layout(len(meta["unit_keys"]), records.schema[1])
+        obs, alive, n_units = records.read_observations(episode)
+        layout = observation_layout(n_units, obs.shape[-1])
         if fields is not None and fields != layout:
             raise ValueError("Training records use multiple TABX observation field layouts")
         fields = layout
-        slc = slice(episode.start, episode.stop)
-        allies = tuple(meta["unit_keys"].index(meta["ally_keys"][slot]) for slot in episode.columns)
-        alive = array(episode.path, "unit_is_alive")[slc, allies].astype(bool)
-        alive &= array(episode.path, "unit_team")[slc, allies] == 0
-        raw = array(episode.path, "obs_flat")[slc][:, episode.columns][alive].astype(np.float32)
+        raw = obs[alive]
         preprocess_obs(raw, None)
         np.maximum(scale, np.abs(raw).max(axis=0), out=scale)
     by_field = {}

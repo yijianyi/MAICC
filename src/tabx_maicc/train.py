@@ -7,7 +7,6 @@ import torch.distributed as dist
 from torch.nn.functional import cross_entropy
 
 from .data import BUCKETS, buckets, collate
-from .evaluate import rollouts, validate_actions
 from .memory import Query, decision_batch
 from .metrics import Metrics, UpdateProfile, append_json
 from .model import EM_TERMS
@@ -52,6 +51,31 @@ def validate_em(model, records, device):
         record_em(metrics, result, counts, ("CEM_action_nll", "CEM_action_accuracy",
                                             "DEM_action_nll", "DEM_action_accuracy"))
     return metrics
+
+
+def validate_actions(model, records, memory, config, device):
+    result = Metrics()
+    model.eval()
+    with th.inference_mode():
+        for i, row in enumerate(records.episodes):
+            ep = records.load(i)
+            keys, _ = memory.encode_episodes(model, [ep])
+            for t in range(row.length):
+                agents = np.flatnonzero(ep.alive[t])
+                if not len(agents):
+                    continue
+                queries = [Query(ep, int(agent), t) for agent in agents]
+                contexts = memory.retrieve(queries, keys[0, t, agents], result)
+                target = th.as_tensor(ep.labels[t, agents], device=device)
+                prefix = BUCKETS[t // 128]
+                for ablated in (False, True):
+                    args, _, _ = decision_batch(queries, contexts, config, device, no_context=ablated)
+                    logits = model("dt", *args)
+                    scope = f"{prefix}/{'no_context' if ablated else 'with_context'}"
+                    result.add(scope + "/action_nll", cross_entropy(logits, target, reduction="sum"), len(agents))
+                    result.add(scope + "/action_accuracy", (logits.argmax(-1) == target).sum(), len(agents))
+                result.add(prefix + "/actions", len(agents))
+    return result
 
 
 def checkpoint(model, optimizer, scaler, state, directory, metadata):
@@ -105,7 +129,7 @@ def dt_work(model, episodes, steps, memory, config, metrics, profile):
     return jobs
 
 
-def run_training(model, train, validation, memory, env, protocol, config, stage, updates,
+def run_training(model, train, validation, memory, config, stage, updates,
                  run_dir, logger, device, rank, world, metadata):
     stage_name = stage
     if rank == 0:
@@ -130,6 +154,7 @@ def run_training(model, train, validation, memory, env, protocol, config, stage,
     state = dict(optimizer_step=0, attempted_updates=0, training_episodes=0, valid_transitions=0,
                  abnormal_updates=0, empty_dt_updates=0)
     consecutive_skips = 0
+    final_checkpoint = None
     while state["optimizer_step"] < updates:
         state["attempted_updates"] += 1
         profile = UpdateProfile(device)
@@ -278,26 +303,16 @@ def run_training(model, train, validation, memory, env, protocol, config, stage,
         evaluate_now = step % config["validation_interval"] == 0 or step == updates
         save_now = step % config["checkpoint_interval"] == 0 or evaluate_now
         if rank == 0 and save_now:
-            path = checkpoint(model, optimizer, scaler, state, run_dir, metadata)
+            final_checkpoint = checkpoint(model, optimizer, scaler, state, run_dir, metadata)
             if evaluate_now:
                 metrics = (validate_em(model, validation, device) if stage == "em"
                            else validate_actions(model, validation, memory, config, device))
                 metrics.log(logger, "validation", step)
-                output = {"checkpoint": str(path), "optimizer_step": step, "offline": metrics.scalars(),
+                output = {"checkpoint": str(final_checkpoint), "optimizer_step": step, "offline": metrics.scalars(),
                           "offline_sums_and_counts": {k: v for k, v in metrics.values.items() if np.isfinite(v[0])},
                           "index_version": metadata["index_version"]}
-                if stage == "dt":
-                    summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
-                                                            path, step, run_dir)
-                    output.update(win_rates=summary, latency=latency, retrieval=retrieval.scalars())
-                    retrieval.log(logger, "rollouts/retrieval", step)
-                    for group, stats in summary.items():
-                        for name, value in stats.items():
-                            logger.log_stat(f"rollouts/{group}/{name}", value, step)
-                    for module, stats in latency.items():
-                        for name, value in stats.items():
-                            logger.log_stat(f"rollouts/latency/{module}/{name}", value, step)
                 append_json(run_dir / "validation.jsonl", output)
                 model.train()
         if world > 1 and save_now:
             dist.barrier()
+    return final_checkpoint

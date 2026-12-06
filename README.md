@@ -50,88 +50,79 @@ Only live, valid labels count, and the loss sums the per-slot global averages.
 ### Inputs and launch
 
 Use Python 3.10, PyTorch 2.7, Transformers 4.46.3, NumPy, PyYAML, and
-FAISS (for example, `faiss-cpu==1.10.0`). Install the TABX runtime
-dependencies in the same Python environment and initialize the pinned
-checkout for DT training and online evaluation. Python 3.10 matches
-`TABX/.python-version` and supports the pinned source's dataclass defaults.
+FAISS (for example, `faiss-cpu==1.10.0`). Python 3.10 matches the pinned
+TABX source's dataclass defaults. Use separate, fixed lists of train and
+validation record directories. Both arguments accept TABX env-centric NPY
+records and `tabx-hdf5-2` collections. HDF5 requires `h5py`. The loader discovers
+shards through descendant `manifest.json` files and verifies each shard's size and
+SHA-256 before indexing. In distributed training, rank 0 checks the shared files
+and other ranks reuse its verification when the local file state matches.
+Pass a `data-merged` root to read
+every registered shard underneath it, or pass separate task subdirectories to
+select a disjoint train/validation split.
 
-```bash
-git submodule update --init --recursive -- TABX
-```
+Both formats use executed actions, live ally slots and undiscounted team
+rewards. For NPY, the executed actions come from `actions_behavior.npy`.
+`--action-labels reference` uses `actions_reference.npy` as DT-only teacher
+targets for NPY. HDF5 v2 uses `transitions/actions` and takes the timeout flag
+from the episode end reason, so a natural finish at step 512 remains terminal.
+The model estimates per-field max-absolute scales from live training
+observations in either format.
 
-Keep
-separate, fixed lists of train and validation record directories. The loader
-uses `reset`, `episode_id`, `done`, and `truncation` to recover original
-episodes and drops a trailing fragment shorter than the cap. Only live team-0
-slots contribute action supervision or retrieval keys. Team return is the
-undiscounted sum of `reward_team[:, 0]` once per transition. CEM, DEM, retrieval and DT histories
-always use
-`actions_behavior.npy`. Pass `--action-labels reference` for a DT-only teacher
-target comparison with `actions_reference.npy`. The default DT targets are
-the executed actions. The model uses per-field max-absolute scales estimated
-from live observations in the training split. The same scales are used
-online and leave invisible and empty zero entries at zero. TABX heuristics
-receive the raw environment observations.
-
-Supply a JSON validation protocol with these fields. The values below illustrate
-the schema. Use task IDs from `1106_tasks_merged_multiagent.json` and
-lengths measured by the reference policy at the recorded TABX revision. The
-task bank declares 10 ally slots, 10 enemy slots and 10 zone slots, producing
-378 observation features and 8 actions per unit.
-
-```json
-{
-  "tabx_revision": "f218a29009d53059cccb0c44ce358ef2ccc3d249",
-  "episode_limit": 512,
-  "physics": "default",
-  "reference_policy": "advanced",
-  "enemy_policy": "advanced",
-  "long_episode_min": 384,
-  "reference_lengths": {"task_id_from_bank": 421},
-  "lineups": [
-    {"task": "task_id_from_bank", "lineup": "full", "replacement_slots": [], "policy_tier": null, "online_memory": false, "seeds": [101, 102, 103, 104]},
-    {"task": "task_id_from_bank", "lineup": "mixed", "replacement_slots": [0, 1], "policy_tier": "novice", "focal_policy": "maicc", "teammate_lineup_seen": false, "online_memory": false, "seeds": [101, 102, 103, 104]},
-    {"task": "task_id_from_bank", "lineup": "mixed", "replacement_slots": [0, 1], "policy_tier": "novice", "focal_policy": "maicc", "teammate_lineup_seen": false, "online_memory": true, "seeds": [101, 102, 103, 104]},
-    {"task": "task_id_from_bank", "lineup": "mixed", "replacement_slots": [0, 1], "policy_tier": "novice", "focal_policy": "expert", "teammate_lineup_seen": false, "online_memory": false, "seeds": [101, 102, 103, 104]}
-  ]
-}
-```
-
-Set `reference_lengths` from historical reference-policy rollouts using the
-same TABX revision, physics, and 512-step cap. At `f218a29`, TABX awards
-the terminal win by team HP ratio, including pure timeouts. Remeasure
-AnyTABX reference lengths and win rates under the pinned environment before
-using them for comparison. Use each task's historical median and fix the
-group threshold before the first MAICC run.
-A lineup's ordered seeds define its adaptation sequence. Online memory is
-cleared at each lineup boundary and follows the original `k`-episode warm-up
-and offline/online mixture. MAICC uses the original soft-policy decay by
-episode number. Paired lineups share task, replacement policy and slots,
-opponent, ordered seeds, and action sampling schedule. Expert controls the
-remaining ally slots using the TABX Expert preset. Use `teammate_lineup_seen`
-to record known training exposure, or omit it when lineup provenance is
-unknown. Task exposure is derived from the training split.
+Set `DATA_MERGED` to the path to your `data-merged` directory. This example
+trains on HDF5 tasks 130 and 147 and validates on task 651. The four-GPU
+command runs offline validation and saves checkpoints. It can run before
+initializing TABX.
 
 ```bash
 torchrun --standalone --nproc-per-node=4 -m src.tabx_maicc \
   --seed 0 --em-updates "${EM_UPDATES}" --dt-updates "${DT_UPDATES}" \
-  --train-records /path/to/train-records \
-  --validation-records /path/to/fixed-validation-records \
-  --task-bank /path/to/1106_tasks_merged_multiagent.json \
-  --validation-protocol /path/to/validation.json
+  --train-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/130" \
+                  "$DATA_MERGED/hp/coach-medium-32tasks-v1/147" \
+  --validation-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/651"
 ```
 
-DT and online evaluation verify that the TABX checkout matches the
-MAICC gitlink and the protocol's `tabx_revision`. By default they load
-`MAICC/TABX/`. An explicit `--tabx-repo` must point to a checkout of the
-same revision. CEM/DEM-only training can run before initializing TABX.
+After training exits successfully, read `final_checkpoint` from the training
+run's `run.json` and use that path as `FINAL_CHECKPOINT`. For online evaluation,
+install the TABX runtime dependencies in the same Python environment and
+initialize the pinned checkout with `git submodule update --init --recursive -- TABX`. The default evaluation checkout is `MAICC/TABX/`, and the
+application checks the checkout against the Git pointer and protocol revision.
 
-Use `python -m src.tabx_maicc` for one device. The update counts are explicit
-per phase. Use `--encoder-checkpoint` with `--dt-updates` to start DT from a
-frozen encoder, or `--evaluate-checkpoint` to replay the DT checkpoint's fixed
-validation protocol. Retrain CEM/DEM, rebuild the index and retrain DT after
-the normalization and completion changes. Existing weights can be run with
-`--evaluate-checkpoint ... --legacy-smoke` for an interface smoke test.
+Supply an evaluation protocol and select task IDs from
+`1106_tasks_merged_multiagent.json`.
+
+```json
+{
+  "tabx_revision": "f218a29009d53059cccb0c44ce358ef2ccc3d249",
+  "physics": "default",
+  "tasks": [
+    {"task": "TASK_ID", "seeds": [101, 102, 103, 104]}
+  ]
+}
+```
+
+```bash
+python -m src.tabx_maicc --evaluate-checkpoint "$FINAL_CHECKPOINT" \
+  --train-records "$DATA_MERGED/hp/coach-medium-32tasks-v1/130" \
+                  "$DATA_MERGED/hp/coach-medium-32tasks-v1/147" \
+  --task-bank /path/to/1106_tasks_merged_multiagent.json \
+  --eval-protocol /path/to/eval.json
+```
+
+Evaluation runs in one process. It loads the checkpoint's model and retrieval
+config, observation scales and episode cap (512 by default). Use the same
+training records for the offline retrieval bank. HDF5 data versions include
+the shard SHA-256 values declared in the manifests, episode identities and
+training cap. A DT checkpoint records its index root and index version. Pass `--index-root` if the bank has been moved.
+A full MAICC team plays the TABX Medium preset. Each completed episode can
+enter online memory for the same task. The memory resets when the task changes,
+and with `k=2` it can first contribute on episode three. Terminal wins and
+timeouts come from TABX, which decides the win by team HP ratio at the pinned
+revision. The Medium heuristic receives raw environment observations.
+
+Use `--encoder-checkpoint` with `--dt-updates` for offline DT training from a
+frozen encoder. Retrain CEM/DEM, rebuild the index and retrain DT after changing
+the training observations or model semantics.
 
 DT runs first audit unfiltered retrieval on a fixed sample of training
 episodes using frozen DEM weights with training dropout. If a same-episode,
@@ -145,35 +136,22 @@ A future width-128 control only changes `n_embd` in the config. A future
 
 ### Outputs
 
-Each run records the config, data splits and versions, seed, validation protocol,
-and reward convention. DT and online evaluation record the TABX checkout,
-revision, imported environment and heuristic modules, and preset paths in
-`run.json`. Checkpoints and run directories include model width,
-depth, head count, and `k`. The shared offline index uses the frozen encoder,
-train split, observation scales, and episode cap as its version key. DT checkpoints record that
-version, so a change to `k` can reuse the index and a change to width gets an
-independent one.
+Training records the config, data splits, seed and reward convention. DT
+checkpoints and the training run record the DEM index version. The shared
+offline index uses the frozen encoder, train split, observation scales and
+episode cap as its version key.
 
-- `curves.jsonl` uses the existing Logger and aligns each phase on
-  `optimizer_step`. The phase's `updates.jsonl` also includes cumulative
-  episodes, valid transitions, abnormal updates, loss numerators and counts,
-  per-rank CUDA peaks, task sampling and duplicate rates, shared DT slot steps,
-  and sampled module profiles. Token counts use episode
-  length for CEM/DEM and query prefix length for DT.
-- `index.jsonl` records valid offline candidate counts by time bucket and
-  timestep. Train and validation retrieval metrics report Top-k scores and
-  returns, distinct original episodes, online hits, shortages, same-episode
-  and same-slot hits, and empty context slots. Empty slots have no valid tokens.
-- `validation.jsonl` records per-bucket action NLL and accuracy. DT also
-  measures the same targets with their retrieved context removed. Live
-  validation logs full-team, fixed long-group, and mixed first-episode win
-  rates, mixed-team recovery, and median and P95 latency by module. FAISS
-  timing includes all ally queries in each environment step, with individual
-  query latency logged separately. Median/P95 latency is also grouped by
-  environment timestep, including 385–512. Each completed rollout is
-  written to `episodes.jsonl` with checkpoint, task, seed, lineup, policy,
-  training exposure, sampling probability, online hit ratio, action trace
-  hash, outcome, return, and duration.
+- `curves.jsonl` and the phase's `updates.jsonl` record optimizer steps,
+  training counters, losses, resource use, task sampling and DT slot steps.
+  `index.jsonl` records valid offline candidate counts by time bucket and step.
+- Training `validation.jsonl` records offline action NLL and accuracy by bucket.
+  DT also evaluates the same labels with their retrieved context removed.
+- Evaluation `run.json` records the checkpoint, DEM index version, task-bank
+  hash, protocol hash, TABX revision and the paths of the imported environment
+  and Medium preset. `episodes.jsonl` records a result per seed, including its
+  task, opponent, win, return, length and timeout. `eval_summary.json` reports
+  wins, episode counts and win rates overall and per task, along with retrieval
+  and latency measurements.
 
 ### A800 acceptance
 
