@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch as th
+import yaml
 
 from src.tabx_maicc.__main__ import train_offline
 from src.tabx_maicc.data import Records, fit_observation_scale
@@ -117,10 +118,50 @@ class TABXH5RecordsTest(unittest.TestCase):
             self.assertEqual(train_records.episode_keys & val_records.episode_keys, val_records.episode_keys)
             self.assertNotEqual(train_records.version, val_records.version)
             self.assertNotEqual(train_records.encoder_version, val_records.encoder_version)
-            args = SimpleNamespace(config=None, seed=0, action_labels=None, train_records=[train],
+            args = SimpleNamespace(config=None, resume_dt=None, seed=0, action_labels=None, train_records=[train],
                                    validation_records=[validation])
             with self.assertRaisesRegex(ValueError, "share original TABX episodes"):
                 train_offline(args, th.device("cpu"), rank=0, world=1)
+
+    def test_resume_dt_keeps_optimizer_progress_when_batching_queries(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            train, validation = root / "train", root / "validation"
+            collection(train, [(seed, 3, 1) for seed in range(1, 8)])
+            collection(validation, [(10, 3, 1)])
+            config = root / "initial.yaml"
+            config.write_text(yaml.safe_dump(dict(n_embd=16, n_head=2, n_layer=1, episode_limit=4,
+                                                  dropout=0.0, batch_episodes=4, checkpoint_interval=1,
+                                                  dt_microbatch_queries=1)))
+            args = SimpleNamespace(config=config, resume_dt=None, seed=0, action_labels=None, tensorboard=False,
+                                   train_records=[train], validation_records=[validation], index_root=None,
+                                   results=root / "initial", encoder_checkpoint=None, em_updates=1, dt_updates=2)
+            device = th.device("cpu")
+            train_offline(args, device, rank=0, world=1)
+            run_dir = next(args.results.rglob("run.json")).parent
+
+            overrides = root / "parallel.yaml"
+            overrides.write_text("microbatch_episodes: 4\ndt_microbatch_queries: null\n")
+            args.config = overrides
+            args.resume_dt = run_dir / "dt/checkpoints/00000001.pt"
+            args.results, args.em_updates, args.seed = root / "resumed", 0, None
+            train_offline(args, device, rank=0, world=1)
+            resumed_dir = next(args.results.rglob("run.json")).parent
+            update, = map(json.loads, (resumed_dir / "dt/updates.jsonl").read_text().splitlines())
+            original_update = json.loads((run_dir / "dt/updates.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(update["optimizer_step"], 2)
+            self.assertEqual(update["dt_slot_steps"], original_update["dt_slot_steps"])
+            self.assertEqual(update["task_cumulative_draws"], 8)
+
+            resumed = th.load(resumed_dir / "dt/checkpoints/00000002.pt", weights_only=True)
+            uninterrupted = th.load(run_dir / "dt/checkpoints/00000002.pt", weights_only=True)
+            self.assertEqual(resumed["state"], uninterrupted["state"])
+            self.assertEqual(resumed["index_root"], uninterrupted["index_root"])
+            self.assertEqual(resumed["index_version"], uninterrupted["index_version"])
+            self.assertEqual(resumed["config"]["microbatch_episodes"], 4)
+            self.assertTrue(resumed["optimizer"]["state"])
+            for parameter in resumed["optimizer"]["state"].values():
+                self.assertEqual(parameter["step"].item(), 2)
 
     def test_rejects_same_size_change_with_or_without_verified_state(self):
         with TemporaryDirectory() as temp:

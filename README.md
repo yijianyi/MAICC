@@ -125,7 +125,18 @@ Use `--encoder-checkpoint` with `--dt-updates` for offline DT training from a
 frozen encoder. Retrain CEM/DEM, rebuild the index and retrain DT after changing
 the training observations or model semantics.
 
-DT runs first audit unfiltered retrieval on a fixed sample of training
+Resume a saved DT run on eight GPUs with four episodes per rank and a global
+batch of 32. Set `DT_CHECKPOINT` to a saved file under `dt/checkpoints` and
+`DT_UPDATES` to the total target optimizer step. Use the original data splits.
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m src.tabx_maicc \
+  --config src/config/algs/MAICC_TABX_8GPU.yaml \
+  --resume-dt "$DT_CHECKPOINT" --dt-updates "$DT_UPDATES" \
+  --train-records "$SPLIT/train" --validation-records "$SPLIT/val"
+```
+
+New DT runs first audit unfiltered retrieval on a fixed sample of training
 episodes using frozen DEM weights with training dropout. If a same-episode,
 same-slot target position is retrieved, subsequent training excludes the
 query's original episode before selecting the Top-50 cosine candidates.

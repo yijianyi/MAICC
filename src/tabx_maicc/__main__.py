@@ -45,11 +45,12 @@ def arguments():
     parser.add_argument("--em-updates", type=int, default=0)
     parser.add_argument("--dt-updates", type=int, default=0)
     parser.add_argument("--encoder-checkpoint", type=Path)
+    parser.add_argument("--resume-dt", type=Path, help="Resume a DT checkpoint up to the total --dt-updates")
     parser.add_argument("--evaluate-checkpoint", type=Path)
     parser.add_argument("--tensorboard", action="store_true")
     args = parser.parse_args()
     if args.evaluate_checkpoint:
-        if args.em_updates or args.dt_updates or args.encoder_checkpoint:
+        if args.em_updates or args.dt_updates or args.encoder_checkpoint or args.resume_dt:
             parser.error("--evaluate-checkpoint is an evaluation-only run")
         if not (args.task_bank and args.eval_protocol):
             parser.error("Evaluation requires --task-bank and --eval-protocol")
@@ -58,18 +59,22 @@ def arguments():
         if int(os.environ.get("WORLD_SIZE", 1)) != 1:
             parser.error("Run --evaluate-checkpoint in a single process")
     else:
-        if min(args.em_updates, args.dt_updates) < 0 or args.seed is None or args.seed < 0:
-            parser.error("Training requires nonnegative update budgets and --seed")
+        if min(args.em_updates, args.dt_updates) < 0 or (args.seed is not None and args.seed < 0):
+            parser.error("Training requires nonnegative update budgets and seed")
+        if args.seed is None and not args.resume_dt:
+            parser.error("Training requires --seed without --resume-dt")
         if not (args.em_updates or args.dt_updates):
             parser.error("Training requires --em-updates or --dt-updates")
         if not args.validation_records:
             parser.error("Training requires --validation-records")
         if args.task_bank or args.eval_protocol:
             parser.error("--task-bank and --eval-protocol are for --evaluate-checkpoint")
-        if args.dt_updates and not (args.em_updates or args.encoder_checkpoint):
-            parser.error("DT needs --em-updates or --encoder-checkpoint")
+        if args.dt_updates and not (args.em_updates or args.encoder_checkpoint or args.resume_dt):
+            parser.error("DT needs --em-updates, --encoder-checkpoint or --resume-dt")
         if args.encoder_checkpoint and (args.em_updates or not args.dt_updates):
             parser.error("--encoder-checkpoint initializes a DT-only training run")
+        if args.resume_dt and (args.em_updates or args.encoder_checkpoint or not args.dt_updates):
+            parser.error("--resume-dt requires --dt-updates and excludes --em-updates and --encoder-checkpoint")
     return args
 
 
@@ -169,8 +174,30 @@ def training_records(args, limit, labels, rank, world):
 
 def train_offline(args, device, rank, world):
     config_path = args.config or DEFAULT_CONFIG
-    config = yaml.safe_load(DEFAULT_CONFIG.read_text()) | yaml.safe_load(config_path.read_text())
-    config["seed"] = args.seed
+    overrides = yaml.safe_load(args.config.read_text()) if args.config else {}
+    resume = load_checkpoint(args.resume_dt) if args.resume_dt else None
+    start_step = 0
+    if resume is None:
+        config = yaml.safe_load(DEFAULT_CONFIG.read_text()) | overrides
+        config["seed"] = args.seed
+        labels = args.action_labels or "behavior"
+    else:
+        if (resume.get("semantics_version") != 2 or resume.get("stage") != "dt"
+                or not resume.get("index_version") or not {"optimizer", "scaler"} <= resume.keys()):
+            raise ValueError("--resume-dt requires a DT training checkpoint with optimizer, scaler and DEM index state")
+        start_step = resume["state"]["optimizer_step"]
+        if args.dt_updates <= start_step:
+            raise ValueError(f"--dt-updates must exceed the checkpoint's completed step {start_step}")
+        labels = resume["action_labels"]
+        saved_config = resume["config"]
+        if args.seed not in (None, saved_config["seed"]) or args.action_labels not in (None, labels):
+            raise ValueError("DT resume requires the checkpoint's seed and action labels")
+        changed = sorted(key for key, value in overrides.items()
+                         if key not in ("microbatch_episodes", "dt_microbatch_queries")
+                         and (key not in saved_config or value != saved_config[key]))
+        if changed:
+            raise ValueError(f"DT resume cannot change these settings: {', '.join(changed)}")
+        config = saved_config | overrides
     positive = ("n_embd", "n_layer", "n_head", "hidden_dim", "episode_limit", "batch_episodes",
                 "microbatch_episodes", "index_batch_episodes", "validation_interval", "checkpoint_interval",
                 "profile_interval", "k", "n_candidates", "lr", "retrieval_preflight_episodes")
@@ -182,10 +209,10 @@ def train_offline(args, device, rank, world):
             or (config.get("grad_norm_clip") is not None and config["grad_norm_clip"] <= 0)):
         raise ValueError(f"Invalid TABX MAICC configuration: {config_path}")
 
-    np.random.seed(args.seed)
-    th.manual_seed(args.seed)
-    random.seed(args.seed)
-    labels = args.action_labels or "behavior"
+    seed = config["seed"]
+    np.random.seed(seed)
+    th.manual_seed(seed)
+    random.seed(seed)
     train, validation = training_records(args, config["episode_limit"], labels, rank, world)
     overlap = set(train.records) & set(validation.records)
     if overlap:
@@ -193,13 +220,20 @@ def train_offline(args, device, rank, world):
     overlap = train.episode_keys & validation.episode_keys
     if overlap:
         raise ValueError(f"Train and validation splits share original TABX episodes: {sorted(overlap)[:5]}")
-    scaling = [fit_observation_scale(train) if rank == 0 and config["normalize_observations"] else None]
-    if world > 1:
-        dist.broadcast_object_list(scaling)
-    train.observation_scale = validation.observation_scale = scaling[0]
-    config["observation_scaling"] = scaling[0]
+    if resume is None:
+        scaling = [fit_observation_scale(train) if rank == 0 and config["normalize_observations"] else None]
+        if world > 1:
+            dist.broadcast_object_list(scaling)
+        config["observation_scaling"] = scaling[0]
+    else:
+        check_model(resume, train.schema, config)
+        if resume["train_version"] != train.version or resume["validation_version"] != validation.version:
+            raise ValueError("DT resume requires the checkpoint's training and validation records")
+    train.observation_scale = validation.observation_scale = config["observation_scaling"]
     model = TABXAgent(config, train.schema).to(device)
-    th.manual_seed(args.seed + rank)
+    if resume is not None:
+        model.load_state_dict(resume["model"])
+    th.manual_seed(seed + rank)
 
     run_dir, logger = start_run(args, config, rank, world)
     metadata = {
@@ -211,6 +245,9 @@ def train_offline(args, device, rank, world):
     }
     run = {**metadata, "mode": "train", "arguments": vars(args), "world_size": world, "command": sys.argv}
     if rank == 0:
+        if resume is not None:
+            run.update(resume_checkpoint=str(args.resume_dt.resolve()), resumed_optimizer_step=start_step)
+            logger.console_logger.info("Resuming DT at optimizer_step=%d/%d", start_step, args.dt_updates)
         for kind, split in (("train", train), ("validation", validation)):
             for bucket, counts in split.metadata["buckets"].items():
                 for counter, value in counts.items():
@@ -237,8 +274,13 @@ def train_offline(args, device, rank, world):
         if unexpected or any(not key.startswith("DT") for key in missing):
             raise ValueError("Incomplete MAICC encoder checkpoint")
     model.eval()
-    index_root = (args.index_root or args.results / "indices").resolve()
+    index_root = args.index_root or args.results / "indices"
+    if resume is not None and args.index_root is None:
+        index_root = Path(resume["index_root"])
+    index_root = index_root.resolve()
     memory = Memory(model, train, config, index_root, device)
+    if resume is not None and resume["index_version"] != memory.version:
+        raise ValueError("DT resume requires the checkpoint's DEM index version")
     if rank == 0:
         logger.console_logger.info("Opening/building DEM index %s", memory.path)
         memory.build(model)
@@ -246,29 +288,32 @@ def train_offline(args, device, rank, world):
         dist.barrier()
     memory.open()
     metadata.update(index_version=memory.version, index_root=str(index_root))
-    preflight = [retrieval_preflight(model, memory, config) if rank == 0 else None]
-    if world > 1:
-        dist.broadcast_object_list(preflight)
-    report = preflight[0]
-    hit = report["metrics"].get("self_supervised_action_hits", 0) > 0
-    config["exclude_query_episode"] = hit or config["exclude_query_episode"] is True
+    if resume is None:
+        preflight = [retrieval_preflight(model, memory, config) if rank == 0 else None]
+        if world > 1:
+            dist.broadcast_object_list(preflight)
+        report = preflight[0]
+        hit = report["metrics"].get("self_supervised_action_hits", 0) > 0
+        config["exclude_query_episode"] = hit or config["exclude_query_episode"] is True
+        if rank == 0:
+            report.update(index_version=memory.version, exclude_query_episode=config["exclude_query_episode"])
+            append_json(run_dir / "retrieval_preflight.jsonl", report)
+            logger.console_logger.info("Unfiltered same-unit hit rate %.4f; exclude query episode=%s",
+                                       report["metrics"].get("self_supervised_action_query_ratio", 0),
+                                       config["exclude_query_episode"])
     if rank == 0:
-        report.update(index_version=memory.version, exclude_query_episode=config["exclude_query_episode"])
-        append_json(run_dir / "retrieval_preflight.jsonl", report)
-        logger.console_logger.info("Unfiltered same-unit hit rate %.4f; exclude query episode=%s",
-                                   report["metrics"].get("self_supervised_action_query_ratio", 0),
-                                   config["exclude_query_episode"])
-        encoder_source = args.encoder_checkpoint or em_checkpoint
+        encoder_source = args.resume_dt or args.encoder_checkpoint or em_checkpoint
         run.update(config=config, index_version=memory.version, index_root=str(index_root),
                    index_path=str(memory.path), index_encoder_source=str(encoder_source))
         write_json(run_dir / "run.json", run)
-        append_json(run_dir / "index.jsonl", dict(optimizer_step=0, index_version=memory.version,
+        append_json(run_dir / "index.jsonl", dict(optimizer_step=start_step, index_version=memory.version,
                                                 candidates=memory.counts(), encoder_source=str(encoder_source)))
         for bucket, values in memory.counts().items():
-            logger.log_stat(f"index/{bucket}/valid_candidates", values["candidates"], 0)
+            logger.log_stat(f"index/{bucket}/valid_candidates", values["candidates"], start_step)
 
     final_checkpoint = run_training(model, train, validation, memory, config, "dt", args.dt_updates,
-                                    run_dir / "dt", logger, device, rank, world, dict(metadata, stage="dt"))
+                                    run_dir / "dt", logger, device, rank, world, dict(metadata, stage="dt"),
+                                    resume=resume)
     if rank == 0:
         run["final_checkpoint"] = str(final_checkpoint)
         write_json(run_dir / "run.json", run)

@@ -1,5 +1,6 @@
 """Optimizer-step training loop for the TABX MAICC experiment."""
 
+from collections import Counter
 from contextlib import nullcontext
 import numpy as np
 import torch as th
@@ -88,14 +89,16 @@ def checkpoint(model, optimizer, scaler, state, directory, metadata):
     return path
 
 
+def draw_update(train, rng, size, n_agents):
+    task = rng.choice(sorted(train.by_task)).item()
+    pool = train.by_task[task]
+    sample = rng.choice(pool, size, replace=len(pool) < size).tolist()
+    length = max(train.episodes[i].length for i in sample)
+    return task, sample, rng.integers(length, size=n_agents).tolist()
+
+
 def sample_update(train, rng, size, n_agents, rank, world):
-    plan = [None]
-    if rank == 0:
-        task = rng.choice(sorted(train.by_task)).item()
-        pool = train.by_task[task]
-        sample = rng.choice(pool, size, replace=len(pool) < size).tolist()
-        length = max(train.episodes[i].length for i in sample)
-        plan[0] = (task, sample, rng.integers(length, size=n_agents).tolist())
+    plan = [draw_update(train, rng, size, n_agents) if rank == 0 else None]
     if world > 1:
         dist.broadcast_object_list(plan)
     return plan[0]
@@ -130,7 +133,7 @@ def dt_work(model, episodes, steps, memory, config, metrics, profile):
 
 
 def run_training(model, train, validation, memory, config, stage, updates,
-                 run_dir, logger, device, rank, world, metadata):
+                 run_dir, logger, device, rank, world, metadata, *, resume=None):
     stage_name = stage
     if rank == 0:
         run_dir.mkdir(parents=True, exist_ok=False)
@@ -149,10 +152,20 @@ def run_training(model, train, validation, memory, config, stage, updates,
         raise ValueError(f"batch_episodes={batch_size} must divide across {world} ranks")
     local = batch_size // world
     sampler = np.random.default_rng(config["seed"])
-    task_draws = {}
-    task_duplicates = {}
+    task_draws = Counter()
+    task_duplicates = Counter()
     state = dict(optimizer_step=0, attempted_updates=0, training_episodes=0, valid_transitions=0,
                  abnormal_updates=0, empty_dt_updates=0)
+    if resume is not None:
+        optimizer.load_state_dict(resume["optimizer"])
+        scaler.load_state_dict(resume["scaler"])
+        state.update(resume["state"])
+        if rank == 0:
+            # Older checkpoints store the draw count. Replay only the sampling plans.
+            for _ in range(state["attempted_updates"]):
+                task, sample, _ = draw_update(train, sampler, batch_size, model.n_agents)
+                task_draws[task] += len(sample)
+                task_duplicates[task] += len(sample) - len(set(sample))
     consecutive_skips = 0
     final_checkpoint = None
     while state["optimizer_step"] < updates:
@@ -160,8 +173,8 @@ def run_training(model, train, validation, memory, config, stage, updates,
         profile = UpdateProfile(device)
         task, sample, steps = sample_update(train, sampler, batch_size, model.n_agents, rank, world)
         repeated = len(sample) - len(set(sample))
-        task_draws[task] = task_draws.get(task, 0) + len(sample)
-        task_duplicates[task] = task_duplicates.get(task, 0) + repeated
+        task_draws[task] += len(sample)
+        task_duplicates[task] += repeated
         start = rank * local
         draw_base = state["attempted_updates"] * batch_size + start
         episodes = [(source, train.load(source), draw_base + i)
