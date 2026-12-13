@@ -192,9 +192,15 @@ def train_offline(args, device, rank, world):
         saved_config = resume["config"]
         if args.seed not in (None, saved_config["seed"]) or args.action_labels not in (None, labels):
             raise ValueError("DT resume requires the checkpoint's seed and action labels")
-        changed = sorted(key for key, value in overrides.items()
-                         if key not in ("microbatch_episodes", "dt_microbatch_queries")
-                         and (key not in saved_config or value != saved_config[key]))
+        changed = sorted(
+            key for key, value in overrides.items()
+            if key not in (
+                "microbatch_episodes",
+                "dt_microbatch_queries",
+                "validation_interval",
+            )
+            and (key not in saved_config or value != saved_config[key])
+        )
         if changed:
             raise ValueError(f"DT resume cannot change these settings: {', '.join(changed)}")
         config = saved_config | overrides
