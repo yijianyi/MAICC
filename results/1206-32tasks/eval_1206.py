@@ -1,0 +1,134 @@
+"""在服务器的 MAICC 仓库根目录执行 python /tmp/eval_1206.py smoke 或 full。"""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import shlex
+from statistics import mean
+import subprocess
+import sys
+from tempfile import mkdtemp
+
+
+BASE = Path("/mnt/cfs/shaopt/data/MARL/yxq/MAICC/1206-32tasks/maicc_runs/medium-RWU3gPLQ")
+BANK = Path("/mnt/cfs/shaopt/data/MARL/task_file/1106_tasks_merged_multiagent.json")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def training_run(base, checkpoint):
+    if checkpoint is None:
+        paths = set()
+        for path in base.rglob("run.json"):
+            meta = read(path)
+            if meta.get("mode") == "train" and meta.get("final_checkpoint"):
+                paths.add(Path(meta["final_checkpoint"]).resolve())
+        if len(paths) != 1:
+            for path in sorted(paths):
+                print(path)
+            raise SystemExit(f"在 {base} 找到 {len(paths)} 个最终存档。请用 --checkpoint 指定 DT 的 .pt 文件。")
+        checkpoint = paths.pop()
+    checkpoint = checkpoint.resolve()
+    if not checkpoint.is_file() or checkpoint.suffix != ".pt":
+        raise SystemExit(f"找不到完整的 DT 存档 {checkpoint}")
+    run = checkpoint.parent.parent.parent
+    if checkpoint.parent != run / "dt" / "checkpoints" or not (run / "run.json").is_file():
+        raise SystemExit("请选择原训练目录的 dt/checkpoints/XXXXXXXX.pt 文件。")
+    return checkpoint, run, read(run / "run.json")
+
+
+def protocol(run, mode, revision):
+    train = read(run / "train_split.json")
+    val = read(run / "validation_split.json")
+    seen = set(train["episodes_per_task"])
+    held = {"275", "647"}
+    if mode == "heldout" and held & (seen | set(val["episodes_per_task"])):
+        raise SystemExit("275 或 647 在训练或验证数据中，无法作为未见任务评估。")
+    if mode == "smoke" and "23" not in seen:
+        raise SystemExit("训练清单中没有预定的试跑任务 23，请核对 checkpoint。")
+    ids = {"smoke": ["23"], "full": sorted(seen, key=int), "heldout": sorted(held, key=int)}[mode]
+    used = {int(key.rsplit("/seed-", 1)[1]) for s in (train, val)
+            for key in s["episodes"] if "/seed-" in key}
+    seeds = list(range(121, 125) if mode == "smoke" else range(101, 121))
+    if used.intersection(seeds):
+        raise SystemExit("评估种子与原数据重叠，请检查数据划分。")
+    return {"tabx_revision": revision, "physics": "default",
+            "tasks": [{"task": task, "seeds": seeds} for task in ids]}
+
+
+def report(out, plan):
+    summary_path, = out.rglob("eval_summary.json")
+    summary = read(summary_path)
+    with (summary_path.parent / "episodes.jsonl").open(encoding="utf-8") as stream:
+        episodes = [json.loads(line) for line in stream if line.strip()]
+    expected = [(t["task"], seed) for t in plan["tasks"] for seed in t["seeds"]]
+    if [(str(e["task"]), e["seed"]) for e in episodes] != expected:
+        raise SystemExit("对局记录和评估协议不一致，请检查输出。")
+    if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
+        raise SystemExit("对局记录和胜率汇总不一致。")
+    with (out / "metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["task", "episodes", "wins", "win_rate", "mean_return", "mean_length", "timeout_rate"])
+        for task in ["ALL"] + [t["task"] for t in plan["tasks"]]:
+            rows = [e for e in episodes if task == "ALL" or str(e["task"]) == task]
+            wins = sum(e["win"] for e in rows)
+            ret = mean(e["return"] for e in rows)
+            length = mean(e["episode_length"] for e in rows)
+            timeout = mean(e["timeout"] for e in rows)
+            writer.writerow([task, len(rows), wins, wins / len(rows), ret, length, timeout])
+            if task == "ALL":
+                print(f"胜率 {wins}/{len(rows)} = {wins/len(rows):.2%}，平均回报 {ret:.4f}，"
+                      f"平均长度 {length:.1f}，超时率 {timeout:.2%}")
+    print("汇总表", out / "metrics.csv")
+    print("对局明细和原始评估结果", summary_path.parent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["smoke", "full", "heldout"])
+    parser.add_argument("--base", type=Path, default=BASE, help="训练输出根目录，也可指定单个训练目录")
+    parser.add_argument("--checkpoint", type=Path, help="手动选择训练目录下的 DT 存档")
+    parser.add_argument("--task-bank", type=Path, default=BANK)
+    args = parser.parse_args()
+    if not Path("src/tabx_maicc/__main__.py").is_file():
+        parser.error("请先进入 MAICC 仓库根目录。")
+    if os.environ.get("WORLD_SIZE", "1") != "1":
+        parser.error("请使用单进程 Python 启动，不要用多卡 torchrun。")
+    checkpoint, run, meta = training_run(args.base, args.checkpoint)
+    records = meta["arguments"]["train_records"]
+    index = meta["index_root"]
+    for path in [args.task_bank, *map(Path, records)]:
+        if not path.exists():
+            parser.error(f"服务器上找不到 {path}")
+    pin = subprocess.check_output(["git", "ls-tree", "HEAD", "--", "TABX"], text=True).split()
+    if len(pin) != 4 or pin[:2] != ["160000", "commit"]:
+        parser.error("当前 Git 提交未固定 TABX 子模块。")
+    plan = protocol(run, args.mode, pin[2])
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    sys.path.insert(0, str(Path.cwd()))
+    from src.tabx_maicc.evaluate import tabx_source
+    tabx_source(Path("TABX"), pin[2])
+    import jax, chex, flax
+    print("JAX", jax.__version__, "Chex", chex.__version__, "Flax", flax.__version__)
+    root = args.base.resolve() / "eval"
+    root.mkdir(exist_ok=True, parents=True)
+    out = Path(mkdtemp(prefix=f"{args.mode}-{checkpoint.stem}-", dir=root))
+    protocol_file = out / "protocol.json"
+    protocol_file.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    cmd = [sys.executable, "-u", "-m", "src.tabx_maicc", "--device", "cuda",
+           "--evaluate-checkpoint", str(checkpoint), "--train-records", *records,
+           "--index-root", index, "--task-bank", str(args.task_bank),
+           "--eval-protocol", str(protocol_file), "--results", str(out)]
+    print("评估目录", out)
+    print("计划对局", sum(len(t["seeds"]) for t in plan["tasks"]))
+    print(shlex.join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+    report(out, plan)
+
+
+if __name__ == "__main__":
+    main()
