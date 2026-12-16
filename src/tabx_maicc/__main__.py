@@ -1,6 +1,7 @@
 """Train or evaluate TABX MAICC: python -m src.tabx_maicc --help."""
 
 import argparse
+from dataclasses import asdict
 from datetime import timedelta
 import json
 import logging
@@ -16,6 +17,7 @@ import torch.distributed as dist
 import yaml
 
 from src.utils.logging import Logger, get_logger
+from .ablation import EVAL_VARIANTS, check_baseline_metadata
 from .data import Records, digest, fit_observation_scale
 from .evaluate import TABXRollout, load_protocol, rollouts
 from .h5_records import discover_h5_inputs, file_digest, verify_h5_shard
@@ -47,9 +49,12 @@ def arguments():
     parser.add_argument("--encoder-checkpoint", type=Path)
     parser.add_argument("--resume-dt", type=Path, help="Resume a DT checkpoint up to the total --dt-updates")
     parser.add_argument("--evaluate-checkpoint", type=Path)
+    parser.add_argument("--eval-variant", choices=EVAL_VARIANTS, help="Evaluation ablation variant (default: A)")
+    parser.add_argument("--eval-baseline-run", type=Path, help="Validate evaluation inputs against a baseline run.json")
     parser.add_argument("--tensorboard", action="store_true")
     args = parser.parse_args()
     if args.evaluate_checkpoint:
+        args.eval_variant = args.eval_variant or "A"
         if args.em_updates or args.dt_updates or args.encoder_checkpoint or args.resume_dt:
             parser.error("--evaluate-checkpoint is an evaluation-only run")
         if not (args.task_bank and args.eval_protocol):
@@ -59,6 +64,8 @@ def arguments():
         if int(os.environ.get("WORLD_SIZE", 1)) != 1:
             parser.error("Run --evaluate-checkpoint in a single process")
     else:
+        if args.eval_variant is not None or args.eval_baseline_run is not None:
+            parser.error("--eval-variant and --eval-baseline-run require --evaluate-checkpoint")
         if min(args.em_updates, args.dt_updates) < 0 or (args.seed is not None and args.seed < 0):
             parser.error("Training requires nonnegative update budgets and seed")
         if args.seed is None and not args.resume_dt:
@@ -327,6 +334,7 @@ def train_offline(args, device, rank, world):
 
 
 def evaluate_checkpoint(args, device):
+    settings = EVAL_VARIANTS[args.eval_variant]
     checkpoint_path = args.evaluate_checkpoint.resolve()
     state = load_checkpoint(checkpoint_path)
     if state.get("semantics_version") != 2 or state["stage"] != "dt" or not state.get("index_version"):
@@ -350,27 +358,34 @@ def evaluate_checkpoint(args, device):
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema,
                       config["episode_limit"], train.observation_scale)
-    run_dir, logger = start_run(args, config, rank=0, world=1)
-    logger.console_logger.info("TABX environment %s at %s, enemy policy %s",
-                               env.provenance["environment_module"], env.provenance["revision"], env.enemy_policy)
-    logger.console_logger.info("Opening/building DEM index %s", memory.path)
-    memory.build(model)
-    memory.open()
     metadata = {
-        "mode": "evaluation", "checkpoint": str(checkpoint_path), "optimizer_step": state["state"]["optimizer_step"],
-        "config": config, "schema": train.schema, "train_version": train.version, "action_labels": labels,
+        "mode": "evaluation", "eval_variant": args.eval_variant, **asdict(settings),
+        "checkpoint": str(checkpoint_path), "checkpoint_sha256": file_digest(checkpoint_path),
+        "optimizer_step": state["state"]["optimizer_step"],
+        "config": config, "schema": list(train.schema), "train_version": train.version, "action_labels": labels,
         "index_version": memory.version, "index_path": str(memory.path.resolve()), "enemy_policy": env.enemy_policy,
         "task_bank_sha256": file_digest(args.task_bank), "eval_protocol_version": digest(protocol),
         "tabx_revision": env.provenance["revision"], "tabx_source": env.provenance,
     }
+    if args.eval_baseline_run is not None:
+        baseline = json.loads(args.eval_baseline_run.read_text(encoding="utf-8"))
+        check_baseline_metadata(baseline, metadata)
+    run_dir, logger = start_run(args, config, rank=0, world=1)
+    logger.console_logger.info("TABX environment %s at %s, enemy policy %s",
+                               env.provenance["environment_module"], env.provenance["revision"], env.enemy_policy)
+    if settings.offline_memory:
+        logger.console_logger.info("Opening/building DEM index %s", memory.path)
+        memory.build(model)
+        memory.open()
     write_json(run_dir / "run.json", {**metadata, "arguments": vars(args), "command": sys.argv})
     write_json(run_dir / "eval_protocol.json", protocol)
 
     step = state["state"]["optimizer_step"]
     summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
-                                           checkpoint_path, step, run_dir)
+                                           checkpoint_path, step, run_dir, variant=args.eval_variant)
     write_json(run_dir / "eval_summary.json", {
-        **summary, "checkpoint": str(checkpoint_path), "enemy_policy": env.enemy_policy,
+        **summary, "eval_variant": args.eval_variant, "checkpoint": str(checkpoint_path),
+        "enemy_policy": env.enemy_policy,
         "latency": latency, "retrieval": retrieval.scalars(),
     })
     logger.log_stat("eval/win_rate", summary["win_rate"], step)

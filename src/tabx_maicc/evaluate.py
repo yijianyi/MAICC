@@ -1,6 +1,7 @@
 """Evaluate a full MAICC team against the pinned TABX Medium policy."""
 
 from collections import defaultdict
+from dataclasses import asdict
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import torch as th
 
 from src.components.epsilon_schedules import DecayThenFlatSchedule
 
+from .ablation import EVAL_VARIANTS
 from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
 from .memory import Query, decision_batch
 from .metrics import Latency, Metrics, append_json
@@ -166,6 +168,8 @@ def load_protocol(path):
 
 def soft_policy_actions(logits, legal, epsilon, draws):
     masked = logits.masked_fill(~th.as_tensor(legal, device=logits.device), -th.inf)
+    if epsilon == 0.0:
+        return masked.argmax(-1).cpu().numpy()
     probs = masked.softmax(-1).cpu().numpy()
     cdf = probs.cumsum(axis=1)
     cdf[:, -1] = 1
@@ -177,7 +181,9 @@ def soft_policy_actions(logits, legal, epsilon, draws):
 
 
 @th.inference_mode()
-def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory):
+def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory, variant="A"):
+    settings = EVAL_VARIANTS[variant]
+    variant_metadata = dict(eval_variant=variant, **asdict(settings))
     model.eval()
     latency, retrieval = Latency(device), Metrics()
     rows = []
@@ -186,10 +192,12 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
     for case in protocol["tasks"]:
         memory.online.clear()
         task, seeds = case["task"], case["seeds"]
+        online_limit = len(seeds) if settings.online_memory else 0
         for number, seed in enumerate(seeds, 1):
             rng = np.random.default_rng(np.random.SeedSequence([seed, 0]))
             action_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
-            epsilon = float(schedule.eval((number - 1) / len(seeds)))
+            epsilon = 0.0 if settings.action_mode == "greedy" else float(schedule.eval((number - 1) / len(seeds)))
+            online_size = len(memory.online)
             episode_retrieval = Metrics()
             env.reset(task, seed)
             observations, action_history, rewards, terminal, alive_history = [], [], [], [], []
@@ -210,16 +218,20 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                 agents = np.flatnonzero(alive)
                 if agents.size:
                     queries = [Query(ep, int(i), t) for i in agents]
-                    with latency.measure("dem_encode", cuda=True):
-                        keys, _ = memory.encode_episodes(model, [ep], online_query=True)
-                    contexts = memory.retrieve(queries, keys[0, t, agents], episode_retrieval,
-                                               online_limit=len(seeds), rng=rng, latency=latency)
+                    if settings.offline_memory:
+                        with latency.measure("dem_encode", cuda=True):
+                            keys, _ = memory.encode_episodes(model, [ep], online_query=True)
+                        contexts = memory.retrieve(queries, keys[0, t, agents], episode_retrieval,
+                                                   online_limit=online_limit, rng=rng, latency=latency)
+                        retrieval.add(prefix + "/dem_input_tokens", len(alive) * (t + 1) * 3)
+                        retrieval.add(prefix + "/dem_valid_tokens", ep.alive.sum() * 3)
+                    else:
+                        contexts = [[] for _ in queries]
                     with latency.measure("dt_inference", cuda=True):
-                        inputs, tokens, valid = decision_batch(queries, contexts, config, device, evaluation=True)
+                        inputs, tokens, valid = decision_batch(queries, contexts, config, device, evaluation=True,
+                                                               no_context=not settings.offline_memory)
                         logits = model("dt", *inputs)
                         actions = soft_policy_actions(logits, available[agents], epsilon, draws[:, agents])
-                    retrieval.add(prefix + "/dem_input_tokens", len(alive) * (t + 1) * 3)
-                    retrieval.add(prefix + "/dem_valid_tokens", ep.alive.sum() * 3)
                     retrieval.add(prefix + "/dt_input_tokens", tokens * len(agents))
                     retrieval.add(prefix + "/dt_valid_tokens", valid.sum())
                     controlled.update((env.allies[i], action) for i, action in zip(agents, actions))
@@ -239,19 +251,23 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
             retrieval.merge(episode_retrieval)
             hits = [episode_retrieval.values[f"{bucket}/online_hit_ratio"] for bucket in BUCKETS]
             online_hits, retrieved = map(sum, zip(*hits))
-            row = dict(checkpoint=str(checkpoint), optimizer_step=step, task=task, seed=seed,
+            online_inserted = settings.online_memory and number < len(seeds)
+            if online_inserted:
+                with latency.measure("online_index_dem_encode", cuda=True):
+                    ep = Trajectory(np.asarray(observations), np.asarray(action_history), np.asarray(rewards, dtype=np.float32),
+                                    np.asarray(terminal), np.asarray(alive_history))
+                    memory.insert(model, ep)
+            row = dict(**variant_metadata, checkpoint=str(checkpoint), optimizer_step=step, task=task, seed=seed,
                        enemy_policy=env.enemy_policy, task_episode=number,
+                       online_memory_size=online_size, online_inserted=online_inserted,
+                       online_hits=int(online_hits), offline_hits=int(retrieved - online_hits),
+                       retrieved_count=int(retrieved),
                        sampling_probability=epsilon, online_hit_ratio=online_hits / retrieved if retrieved else None,
                        action_trace_sha256=sha256(np.asarray(action_history, dtype="<i8").tobytes()).hexdigest(),
                        win=win, episode_length=len(rewards), timeout=timeout, index_version=memory.version,
                        **{"return": sum(rewards)})
             append_json(directory / "episodes.jsonl", row)
             rows.append(row)
-            if number < len(seeds):
-                with latency.measure("online_index_dem_encode", cuda=True):
-                    ep = Trajectory(np.asarray(observations), np.asarray(action_history), np.asarray(rewards, dtype=np.float32),
-                                    np.asarray(terminal), np.asarray(alive_history))
-                    memory.insert(model, ep)
     memory.online.clear()
     timings = latency.summary()
     for module in ("dem_encode", "faiss_retrieval", "dt_inference"):
