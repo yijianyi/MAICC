@@ -1,4 +1,4 @@
-"""在服务器的 MAICC 仓库根目录执行 python /tmp/eval_1206.py smoke 或 full。"""
+"""在服务器的 MAICC 仓库根目录运行 TABX 评估或消融实验。"""
 
 import argparse
 import csv
@@ -11,9 +11,13 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
+from src.tabx_maicc.ablation import EVAL_VARIANTS
+
 
 BASE = Path("/mnt/cfs/shaopt/data/MARL/yxq/MAICC/1206-32tasks/maicc_runs/medium-RWU3gPLQ")
 BANK = Path("/mnt/cfs/shaopt/data/MARL/task_file/1106_tasks_merged_multiagent.json")
+ABLATION_TASKS = {"23", "130", "208", "4303", "657", "5110"}
+ABLATION_SEEDS = list(range(101, 121))
 
 
 def read(path):
@@ -60,6 +64,26 @@ def protocol(run, mode, revision):
             "tasks": [{"task": task, "seeds": seeds} for task in ids]}
 
 
+def evaluation_run(directory):
+    protocols = list(directory.rglob("eval_protocol.json"))
+    if len(protocols) != 1:
+        raise ValueError(f"Expected one eval_protocol.json in {directory}, found {len(protocols)}")
+    return protocols[0].parent
+
+
+def ablation_protocol(baseline):
+    full = read(evaluation_run(baseline) / "eval_protocol.json")
+    selected = [{**case, "task": str(case["task"])} for case in full["tasks"]
+                if str(case["task"]) in ABLATION_TASKS]
+    if len(selected) != len(ABLATION_TASKS) or {case["task"] for case in selected} != ABLATION_TASKS:
+        raise ValueError("Baseline must contain each ablation task exactly once")
+    if any(case["seeds"] != ABLATION_SEEDS for case in selected):
+        raise ValueError("Ablation tasks must use baseline seeds 101–120 in order")
+    if full["physics"] != "default":
+        raise ValueError("Ablation requires the default physics preset")
+    return {"tabx_revision": full["tabx_revision"], "physics": full["physics"], "tasks": selected}
+
+
 def report(out, plan):
     summary_path, = out.rglob("eval_summary.json")
     summary = read(summary_path)
@@ -89,25 +113,51 @@ def report(out, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["smoke", "full", "heldout"])
+    parser.add_argument("mode", choices=["smoke", "full", "heldout", "ablate"])
     parser.add_argument("--base", type=Path, default=BASE, help="训练输出根目录，也可指定单个训练目录")
     parser.add_argument("--checkpoint", type=Path, help="手动选择训练目录下的 DT 存档")
     parser.add_argument("--task-bank", type=Path, default=BANK)
+    parser.add_argument("--variant", choices=EVAL_VARIANTS, help="消融实验编号")
+    parser.add_argument("--baseline", type=Path, help="原始 A 组评估目录")
     args = parser.parse_args()
+    if args.mode == "ablate":
+        if args.variant is None or args.baseline is None:
+            parser.error("ablate 需要 --variant 和 --baseline。")
+        if args.checkpoint is not None:
+            parser.error("ablate 从基线读取 checkpoint，请省略 --checkpoint。")
+    elif args.variant is not None or args.baseline is not None:
+        parser.error("--variant 和 --baseline 用于 ablate 模式。")
     if not Path("src/tabx_maicc/__main__.py").is_file():
         parser.error("请先进入 MAICC 仓库根目录。")
     if os.environ.get("WORLD_SIZE", "1") != "1":
         parser.error("请使用单进程 Python 启动，不要用多卡 torchrun。")
-    checkpoint, run, meta = training_run(args.base, args.checkpoint)
-    records = meta["arguments"]["train_records"]
-    index = meta["index_root"]
+    baseline_meta_path = None
+    if args.mode == "ablate":
+        try:
+            baseline_meta_path = evaluation_run(args.baseline) / "run.json"
+            baseline = read(baseline_meta_path)
+            if baseline["mode"] != "evaluation" or baseline.get("eval_variant", "A") != "A":
+                raise ValueError("--baseline must be an A evaluation")
+            plan = ablation_protocol(args.baseline)
+            checkpoint, _, train_meta = training_run(args.base, Path(baseline["checkpoint"]))
+            records = baseline["arguments"]["train_records"]
+            index = baseline["arguments"].get("index_root") or train_meta["index_root"]
+        except (OSError, KeyError, ValueError) as error:
+            parser.error(str(error))
+    else:
+        checkpoint, run, meta = training_run(args.base, args.checkpoint)
+        records = meta["arguments"]["train_records"]
+        index = meta["index_root"]
     for path in [args.task_bank, *map(Path, records)]:
         if not path.exists():
             parser.error(f"服务器上找不到 {path}")
     pin = subprocess.check_output(["git", "ls-tree", "HEAD", "--", "TABX"], text=True).split()
     if len(pin) != 4 or pin[:2] != ["160000", "commit"]:
         parser.error("当前 Git 提交未固定 TABX 子模块。")
-    plan = protocol(run, args.mode, pin[2])
+    if baseline_meta_path is None:
+        plan = protocol(run, args.mode, pin[2])
+    elif plan["tabx_revision"] != pin[2]:
+        parser.error(f"基线使用 TABX {plan['tabx_revision']}，当前提交固定为 {pin[2]}。")
     os.environ["JAX_PLATFORMS"] = "cpu"
     sys.path.insert(0, str(Path.cwd()))
     from src.tabx_maicc.evaluate import tabx_source
@@ -116,13 +166,16 @@ def main():
     print("JAX", jax.__version__, "Chex", chex.__version__, "Flax", flax.__version__)
     root = args.base.resolve() / "eval"
     root.mkdir(exist_ok=True, parents=True)
-    out = Path(mkdtemp(prefix=f"{args.mode}-{checkpoint.stem}-", dir=root))
+    prefix = f"ablate-{args.variant}" if args.mode == "ablate" else args.mode
+    out = Path(mkdtemp(prefix=f"{prefix}-{checkpoint.stem}-", dir=root))
     protocol_file = out / "protocol.json"
     protocol_file.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     cmd = [sys.executable, "-u", "-m", "src.tabx_maicc", "--device", "cuda",
            "--evaluate-checkpoint", str(checkpoint), "--train-records", *records,
            "--index-root", index, "--task-bank", str(args.task_bank),
            "--eval-protocol", str(protocol_file), "--results", str(out)]
+    if baseline_meta_path is not None:
+        cmd.extend(["--eval-variant", args.variant, "--eval-baseline-run", str(baseline_meta_path)])
     print("评估目录", out)
     print("计划对局", sum(len(t["seeds"]) for t in plan["tasks"]))
     print(shlex.join(cmd), flush=True)
