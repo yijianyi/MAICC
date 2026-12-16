@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import json
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch as th
@@ -12,7 +13,8 @@ import yaml
 
 from src.modules.agents.transformer_agent import TransformerAgent
 from src.tabx_maicc.data import Records, Trajectory, collate, fit_observation_scale, preprocess_obs, trajectory_features
-from src.tabx_maicc.evaluate import soft_policy_actions
+from src.tabx_maicc.__main__ import arguments
+from src.tabx_maicc.evaluate import rollouts, soft_policy_actions
 from src.tabx_maicc.memory import Memory, Query, decision_batch
 from src.tabx_maicc.metrics import Metrics
 from src.tabx_maicc.model import TABXAgent
@@ -111,6 +113,92 @@ class TABXMAICCTest(unittest.TestCase):
         draws = np.array([[.4, .4], [.95, .01]])
         self.assertEqual(soft_policy_actions(logits, legal, 1, draws).tolist(), [2, 0])
         self.assertEqual(soft_policy_actions(logits, legal, 0, draws).tolist(), [0, 2])
+
+    def test_eval_variant_defaults_to_baseline(self):
+        argv = ["tabx_maicc", "--train-records", "train", "--evaluate-checkpoint", "checkpoint.pt",
+                "--task-bank", "tasks.json", "--eval-protocol", "protocol.json"]
+        with patch("sys.argv", argv):
+            self.assertEqual(arguments().eval_variant, "A")
+        with patch("sys.argv", argv + ["--eval-variant", "E"]):
+            self.assertEqual(arguments().eval_variant, "E")
+        with patch("sys.argv", argv[:3] + ["--eval-variant", "E"]), patch("sys.stderr") as stderr:
+            with self.assertRaises(SystemExit):
+                arguments()
+            self.assertIn("require --evaluate-checkpoint", "".join(call.args[0] for call in stderr.write.call_args_list))
+
+    def test_rollout_ablation_modes_and_task_isolation(self):
+        config = settings(episode_limit=2, k=2)
+        protocol = {"tasks": [{"task": task, "seeds": [101, 102, 103]} for task in ("a", "b")]}
+
+        def rollout(variant):
+            model = Mock(return_value=th.tensor([[1., 100., 2.]]))
+            memory = Mock(online=[], version="test-index")
+            context = episode(1, agents=2)
+            memory.encode_episodes.return_value = (np.zeros((1, 2, 2, 1)), None)
+            memory.insert.side_effect = lambda model, ep: memory.online.append(ep)
+
+            def retrieve(queries, keys, metrics, *, online_limit, **kwargs):
+                online = online_limit > 0 and len(memory.online) >= config["k"]
+                metrics.add("1-128/online_hit_ratio", int(online), 1)
+                return [[(memory.online[0] if online else context, 0)] for _ in queries]
+
+            memory.retrieve.side_effect = retrieve
+            env = Mock(allies=("active", "inactive"), idle=0, enemy_policy="medium", stepped=False)
+            env.observe.return_value = (np.ones((2, 3)), np.array([[True, False, True], [True, False, False]]),
+                                        np.array([True, False]))
+            env.actions.side_effect = lambda actions: actions
+            env.step.side_effect = [(0.25, False, False, False), (0.5, True, True, True)] * 6
+
+            with TemporaryDirectory() as temp:
+                path = Path(temp)
+                options = {} if variant == "A" else {"variant": variant}
+                summary, latency, retrieval = rollouts(model, memory, config, env, protocol, DEVICE,
+                                                       "checkpoint.pt", 126563, path, **options)
+                rows = [json.loads(line) for line in (path / "episodes.jsonl").read_text().splitlines()]
+            offline = variant != "E"
+            online = variant in ("A", "D")
+            greedy = variant in ("C", "D", "E")
+            self.assertEqual(summary["wins"], 6)
+            self.assertTrue(all(row["win"] and row["timeout"] for row in rows))
+            self.assertEqual(memory.online, [])
+            self.assertEqual(memory.insert.call_count, 4 if online else 0)
+            self.assertEqual(memory.retrieve.call_count, 12 if offline else 0)
+            self.assertEqual(memory.encode_episodes.call_count, 12 if offline else 0)
+            self.assertEqual({call.kwargs["online_limit"] for call in memory.retrieve.call_args_list},
+                             {3 if online else 0} if offline else set())
+            self.assertEqual([row["online_memory_size"] for row in rows], [0, 1, 2] * 2 if online else [0] * 6)
+            self.assertEqual([row["online_inserted"] for row in rows], [online, online, False] * 2)
+            self.assertEqual([row["online_hits"] for row in rows], [0, 0, 2] * 2 if online else [0] * 6)
+            self.assertTrue(all(row["retrieved_count"] == (2 if offline else 0) for row in rows))
+            for row in rows:
+                self.assertEqual(row["offline_hits"], row["retrieved_count"] - row["online_hits"])
+                self.assertEqual(row["eval_variant"], variant)
+                self.assertEqual(row["online_hit_ratio"], row["online_hits"] / 2 if offline else None)
+            probabilities = [row["sampling_probability"] for row in rows[:3]]
+            np.testing.assert_allclose(probabilities, [0., 0., 0.] if greedy else [1., .1, .01])
+            for call in env.actions.call_args_list:
+                actions, = call.args
+                self.assertEqual(actions["inactive"], 0)
+                self.assertIn(actions["active"], [2] if greedy else [0, 2])
+            if not offline:
+                self.assertNotIn("dem_encode", latency)
+                self.assertFalse(any("dem_" in key for key in retrieval.scalars()))
+                _, obs, actions, post, _, positions, _, rtg = model.call_args.args
+                self.assertEqual(positions.tolist(), [4, 5])
+                self.assertEqual(obs.shape[1], 2)
+                self.assertEqual(actions[0, 0].item(), 2)
+                self.assertEqual(post[0, 0, 0].item(), 0.25)
+                th.testing.assert_close(rtg[0, :, 0], th.tensor([2., 1.75]))
+            return [row["action_trace_sha256"] for row in rows if row["task_episode"] <= 2]
+
+        traces = {}
+        for variant in "ABCDE":
+            with self.subTest(variant=variant):
+                traces[variant] = rollout(variant)
+        if {"A", "B"} <= traces.keys():
+            self.assertEqual(traces["A"], traces["B"])
+        if {"C", "D"} <= traces.keys():
+            self.assertEqual(traces["C"], traces["D"])
 
     def test_task_balanced_plan(self):
         records = SimpleNamespace(by_task={"a": [0, 1], "b": [2]},

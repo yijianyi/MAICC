@@ -8,6 +8,9 @@ import unittest
 
 import numpy as np
 
+from compare_ablation import load_episodes, tables
+from eval_1206 import ABLATION_SEEDS, ablation_protocol
+from src.tabx_maicc.ablation import check_baseline_metadata
 from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, load_protocol, summarize, tabx_source
 
 
@@ -80,6 +83,65 @@ class TABXEvaluationProtocolTest(unittest.TestCase):
             "by_task": {"42": {"wins": 1, "episodes": 2, "win_rate": .5},
                         "11": {"wins": 1, "episodes": 1, "win_rate": 1}},
         })
+
+    def test_ablation_protocol_preserves_baseline_order_and_seeds(self):
+        selected = [{"task": task, "seeds": ABLATION_SEEDS} for task in ("23", "130", "208", "657", "4303", "5110")]
+        full = {"tabx_revision": REVISION, "physics": "default",
+                "tasks": [selected[0], {"task": "42", "seeds": [101]}, *selected[1:]]}
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / "seed-0"
+            run.mkdir()
+            path = run / "eval_protocol.json"
+            path.write_text(json.dumps(full))
+            plan = ablation_protocol(root)
+            self.assertEqual(plan, {**full, "tasks": selected})
+            full["tasks"][-1] = {"task": "23", "seeds": ABLATION_SEEDS}
+            path.write_text(json.dumps(full))
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                ablation_protocol(root)
+            full["tasks"][-1] = {"task": "5110", "seeds": ABLATION_SEEDS[::-1]}
+            path.write_text(json.dumps(full))
+            with self.assertRaisesRegex(ValueError, "seeds 101–120 in order"):
+                ablation_protocol(root)
+
+    def test_ablation_pairing_and_action_traces(self):
+        plan = {"tasks": [{"task": "23", "seeds": ABLATION_SEEDS}]}
+        original = [dict(task="23", seed=seed, task_episode=number, win=number == 1,
+                         timeout=number == 1, episode_length=9, online_hit_ratio=0,
+                         action_trace_sha256=str(seed), **{"return": 0.5})
+                    for number, seed in enumerate(ABLATION_SEEDS, 1)]
+        changed = [{**row, "win": row["task_episode"] in (2, 3), "return": 0.75} for row in original]
+        with TemporaryDirectory() as temp:
+            run = Path(temp)
+            path = run / "episodes.jsonl"
+            path.write_text("\n".join(map(json.dumps, original)))
+            baseline = load_episodes(run, plan)
+            path.write_text("\n".join(map(json.dumps, changed)))
+            comparison = load_episodes(run, plan)
+            overall, _, by_episode, paired = tables(plan, {"A": baseline, "B": comparison})
+            self.assertEqual(overall[0]["wins"], 1)
+            self.assertEqual(by_episode[1]["cumulative_win_rate"], 0.5)
+            self.assertEqual((paired[0]["wins_gained"], paired[0]["wins_lost"], paired[0]["net_wins"]), (2, 1, 1))
+            self.assertEqual(paired[0]["return_delta"], 0.25)
+            self.assertEqual(paired[0]["early_trace_matches"], 2)
+            for rows in (changed[::-1], changed[:-1], changed[:-1] + [changed[-2]],
+                         [{**changed[0], "task_episode": 2}, *changed[1:]]):
+                path.write_text("\n".join(map(json.dumps, rows)))
+                with self.assertRaisesRegex(ValueError, "task/seed/task_episode"):
+                    load_episodes(run, plan)
+
+    def test_ablation_validates_provenance_from_legacy_and_hashed_baselines(self):
+        baseline = dict(checkpoint="checkpoint.pt", optimizer_step=126563, config={"k": 2},
+                        schema=[10, 378, 8], train_version="train", action_labels="behavior",
+                        index_version="index", enemy_policy="medium", task_bank_sha256="bank",
+                        tabx_revision=REVISION)
+        candidate = dict(baseline, checkpoint_sha256="weights")
+        check_baseline_metadata(baseline, candidate)
+        with self.assertRaisesRegex(ValueError, "index_version"):
+            check_baseline_metadata(baseline, dict(candidate, index_version="other"))
+        with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
+            check_baseline_metadata(dict(baseline, checkpoint_sha256="other"), candidate)
 
 
 if __name__ == "__main__":
