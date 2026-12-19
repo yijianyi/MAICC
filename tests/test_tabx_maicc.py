@@ -12,11 +12,11 @@ import torch as th
 import yaml
 
 from src.modules.agents.transformer_agent import TransformerAgent
-from src.tabx_maicc.ablation import RTG_TRAIN_VERSION, get_rtg_targets
+from src.tabx_maicc.ablation import RERANK_VARIANTS, RTG_TRAIN_VERSION, get_rerank_mode, get_rtg_targets
 from src.tabx_maicc.data import Records, Trajectory, collate, fit_observation_scale, preprocess_obs, trajectory_features
 from src.tabx_maicc.__main__ import arguments
 from src.tabx_maicc.evaluate import rollouts, soft_policy_actions
-from src.tabx_maicc.memory import Memory, Query, decision_batch
+from src.tabx_maicc.memory import Memory, Query, RerankAudit, decision_batch, offline_eval_scores
 from src.tabx_maicc.metrics import Metrics
 from src.tabx_maicc.model import TABXAgent
 from src.tabx_maicc.train import sample_update, temporal_counts
@@ -159,7 +159,7 @@ class TABXMAICCTest(unittest.TestCase):
                 "--task-bank", "tasks.json", "--eval-protocol", "protocol.json"]
         with patch("sys.argv", argv):
             self.assertEqual(arguments().eval_variant, "A")
-        for variant in ("E", "C-RTG", "E-RTG"):
+        for variant in ("E", "C-RTG", "E-RTG", "C-Win", "C-Sim"):
             with patch("sys.argv", argv + ["--eval-variant", variant]):
                 self.assertEqual(arguments().eval_variant, variant)
         with patch("sys.argv", argv[:3] + ["--eval-variant", "E"]), patch("sys.stderr") as stderr:
@@ -261,6 +261,160 @@ class TABXMAICCTest(unittest.TestCase):
         self.assertTrue(set(ids).issubset(records.by_task[task]))
         self.assertEqual(len(steps), 4)
         self.assertLess(max(steps), max(records.episodes[i].length for i in ids))
+
+    def test_offline_eval_ranking_formulas_and_raw_returns(self):
+        config = settings()
+        sim = np.array([.99, .98, .97, .95], np.float32)
+        returns = np.array([-1.1, 1.05, 1.2, 1.9], np.float32)
+        original = returns.copy()
+        base = (sim + 1) / 2
+        for mode, expected, top in (
+            ("continuous", base + .8 * (returns + 2) / 4, [3, 2]),
+            ("win_sign", base + .8 * (np.sign(returns) + 2) / 4, [1, 2]),
+            ("similarity_only", base, [0, 1]),
+        ):
+            actual = offline_eval_scores(sim, returns, config, mode)
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(np.argsort(-actual)[:2].tolist(), top)
+            np.testing.assert_array_equal(returns, original)
+        self.assertEqual(config["return_weight"], .8)
+        positive = abs(returns)
+        win = offline_eval_scores(sim, positive, config, "win_sign")
+        np.testing.assert_array_equal(np.argsort(-win), np.argsort(-base))
+        np.testing.assert_array_equal(offline_eval_scores(sim, returns * 0, config, "win_sign"), base + .4)
+        with self.assertRaisesRegex(ValueError, "return range"):
+            offline_eval_scores(sim, returns, dict(config, max_return=-2.))
+        with self.assertRaisesRegex(ValueError, "mode"):
+            offline_eval_scores(sim, returns, config, "other")
+        with self.assertRaisesRegex(ValueError, "Unknown variant"):
+            get_rerank_mode("other")
+
+    def rerank_memory(self, returns):
+        memory = Memory.__new__(Memory)
+        memory.config = settings(episode_limit=2)
+        memory.version, memory.width, memory.online = "index", 2, []
+        memory.returns = np.array(returns, np.float32)
+        memory.offsets = np.arange(3) * len(returns)
+        cosine = np.array([.99, .98, .97, .95])[:len(returns)]
+        index = memory._index(np.column_stack([cosine, np.sqrt(1 - cosine ** 2)]))
+        sources = np.column_stack([np.arange(len(returns)), np.zeros(len(returns), dtype=int)])
+        memory.offline_index = Mock(return_value=(Mock(ntotal=index.ntotal, search=Mock(wraps=index.search)), sources))
+        episodes, records = [], []
+        for i, reward in enumerate(returns):
+            ep = episode(2)
+            ep.rewards[:] = [reward, 0]
+            episodes.append(ep)
+            task, tier = ("23", "high") if i % 2 else ("130", "half")
+            records.append(SimpleNamespace(task=task, columns=(i + 2,), key=f"h5/{task}/{tier}/ckpt/seed-{i}"))
+        memory.records = SimpleNamespace(episodes=records)
+        memory.load_offline = Mock(side_effect=episodes.__getitem__)
+        memory.encode_episodes = Mock(return_value=(np.tile([1., 0.], (1, 2, 1, 1)), None))
+        return memory
+
+    def test_rerank_guard_and_short_candidate_pools(self):
+        q, keys = Query(episode(1), 0, 0), np.array([[1., 0.]])
+        memory = self.rerank_memory([1.])
+        with self.assertRaisesRegex(ValueError, "mode"):
+            memory.retrieve([q], keys, Metrics(), rerank_mode="unknown")
+        with self.assertRaisesRegex(ValueError, "offline-only"):
+            memory.retrieve([q], keys, Metrics(), online_limit=1, rerank_mode="win_sign")
+        with self.assertRaisesRegex(ValueError, "training"):
+            memory.retrieve([Query(q.trajectory, 0, 0, source=0)], keys, Metrics(), rerank_mode="similarity_only")
+        with self.assertRaisesRegex(ValueError, "reranking ablation"):
+            rollouts(None, None, memory.config, None, {}, DEVICE, None, 0, None, "C-Win", rtg_targets={})
+        audit = RerankAudit("C-Win", "23", 101)
+        for returns in ([1.], []):
+            memory = self.rerank_memory(returns)
+            memory.retrieve([q], keys, Metrics(), rerank_mode="win_sign", rerank_audit=audit)
+        stats = audit.summary()
+        self.assertEqual((stats["retrieval_queries"], stats["retrieval_shortage_queries"]), (2, 2))
+        self.assertEqual((stats["padding_hits"], stats["retrieved_count"]), (3, 1))
+        self.assertEqual(stats["continuous_sim_top1_match"], 1.)
+        for field in ("continuous_sim_overlap", "win_sim_ordered_match", "retrieval_same_unit_type_ratio"):
+            self.assertIsNone(stats[field])
+        self.assertIsNone(audit.rows[-1]["candidate_positive_ratio"])
+        self.assertIsNone(audit.rows[-1]["candidate_all_positive"])
+
+    def test_topk_identity_includes_agent_within_source_episode(self):
+        memory = self.rerank_memory([1., 1.])
+        memory.offline_index.return_value[1][1] = (0, 1)
+        memory.records.episodes[0].columns = (2, 5)
+        memory.load_offline = Mock(return_value=episode(2, agents=2))
+        audit = RerankAudit("C-Sim", "23", 101)
+        memory.retrieve([Query(episode(1), 0, 0)], np.array([[1., 0.]]), Metrics(),
+                        rerank_mode="similarity_only", rerank_audit=audit)
+        row, = audit.rows
+        self.assertEqual(row["topk_by_mode"]["continuous"], [(0, 0), (0, 1)])
+        self.assertEqual([hit["source_slot"] for hit in row["selected_hits"]], [2, 5])
+        self.assertEqual(row["continuous_sim_overlap"], 1.)
+        self.assertTrue(row["win_sim_ordered_match"])
+
+    def test_rerank_rollout_audit_is_observational(self):
+        model = TABXAgent(settings(episode_limit=2), (1, 3, 4)).eval()
+        protocol = {"tasks": [{"task": "23", "seeds": [101]}]}
+        unit = dict(unit_id=4, attack_type=1)
+        types = {("23", 0): unit, ("23", 3): unit, ("130", 4): dict(unit_id=4, attack_type=0)}
+
+        def run(variant, returns, audit=True):
+            memory = self.rerank_memory(returns)
+            env = Mock(allies=("ally",), idle=0, enemy_policy="medium", stepped=False)
+            env.observe.return_value = (np.ones((1, 3)), np.ones((1, 4), bool), np.ones(1, bool))
+            env.actions.side_effect = lambda actions: actions
+            env.step.side_effect = [(.25, False, False, False), (.5, True, True, True)]
+            with TemporaryDirectory() as temp, patch.object(model, "forward", wraps=model.forward) as forward, \
+                    patch("src.tabx_maicc.evaluate.RerankAudit", side_effect=RerankAudit if audit else None,
+                          return_value=None):
+                path = Path(temp)
+                rollouts(model, memory, memory.config, env, protocol, DEVICE, "dt.pt", 126563, path, variant,
+                         unit_types=types)
+                row = json.loads((path / "episodes.jsonl").read_text())
+                log = path / "retrieval_audit.jsonl"
+                records = list(map(json.loads, log.read_text().splitlines())) if log.exists() else []
+            self.assertEqual(len(records), 2 if audit and variant in RERANK_VARIANTS else 0)
+            self.assertEqual(memory.offline_index.return_value[0].search.call_count, 2)
+            self.assertEqual(memory.load_offline.call_count, 4)
+            self.assertEqual((memory.encode_episodes.call_count, forward.call_count), (2, 2))
+            self.assertEqual(memory.online, [])
+            self.assertEqual((row["offline_hits"], row["online_hits"], row["sampling_probability"]), (4, 0, 0))
+            self.assertEqual((row["initial_rtg"], row["rtg_reference_variant"]), (2., "C"))
+            self.assertIsNone(get_rtg_targets(variant, protocol, "other"))
+            np.testing.assert_array_equal(memory.returns, np.asarray(returns, np.float32))
+            return row, records, [call.args[1:] for call in forward.call_args_list]
+
+        returns = [-1.10, 1.05, 1.20, 1.90]
+        for variant, expected in (("C-Win", [1, 2]), ("C-Sim", [0, 1])):
+            with self.subTest(variant=variant):
+                row, records, inputs = run(variant, returns)
+                plain, _, original = run(variant, returns, audit=False)
+                self.assertEqual(row["action_trace_sha256"], plain["action_trace_sha256"])
+                th.testing.assert_close(inputs, original, rtol=0, atol=0)
+                self.assertEqual(row["retrieval_queries"], 2)
+                self.assertEqual(row["retrieval_same_task_ratio"], .5)
+                self.assertEqual(row["retrieval_high_tier_ratio"], .5)
+                self.assertEqual(row["retrieval_same_unit_type_ratio"], .5 if variant == "C-Win" else 1.)
+                self.assertEqual(row["retrieval_different_unit_type_ratio"], .5 if variant == "C-Win" else 0.)
+                self.assertEqual(row["known_unit_type_hits"], 4 if variant == "C-Win" else 2)
+                self.assertEqual(row["retrieval_positive_ratio"], 1. if variant == "C-Win" else .5)
+                self.assertEqual(row["candidate_positive_ratio"], .75)
+                self.assertEqual(row["rerank_return_weight"], .8 if variant == "C-Win" else 0.)
+                self.assertEqual([r["timestep"] for r in records], [0, 1])
+                for record in records:
+                    self.assertEqual(record["topk_by_mode"]["continuous"], [[3, 0], [2, 0]])
+                    self.assertEqual(record["continuous_win_overlap"], .5)
+                    self.assertEqual(record["continuous_sim_overlap"], 0.)
+                    self.assertEqual(record["win_sim_overlap"], .5)
+                    self.assertFalse(record["win_sim_ordered_match"])
+                    for i, hit in zip(expected, record["selected_hits"]):
+                        self.assertEqual((hit["source_episode"], hit["source_slot"]), (i, i + 2))
+                        self.assertAlmostEqual(hit["raw_return"], returns[i])
+                        self.assertEqual(hit["ranking_return"], 1. if variant == "C-Win" else None)
+        # The same selected trajectories must yield identical inputs, including raw context RTG.
+        positive = [1.25] * 4
+        _, _, base = run("C", positive)
+        for variant in RERANK_VARIANTS:
+            row, _, inputs = run(variant, positive)
+            self.assertEqual(row["win_sim_ordered_match"], 1.)
+            th.testing.assert_close(inputs, base, rtol=0, atol=0)
 
     def test_behavior_history_and_train_only_scales(self):
         with TemporaryDirectory() as temp:

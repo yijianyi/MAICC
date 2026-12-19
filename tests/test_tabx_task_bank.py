@@ -11,13 +11,14 @@ from unittest.mock import patch
 
 import numpy as np
 
-from compare_ablation import RTG_PAIRS, load_episodes, load_runs, main as compare, tables
-from eval_1206 import ABLATION_SEEDS, ablation_protocol, report, rtg_ablation_protocol
+from compare_ablation import RERANK_PAIRS, RTG_PAIRS, load_episodes, load_runs, main as compare, tables
+from eval_1206 import ABLATION_SEEDS, ablation_protocol, print_ablation_plan, report, rtg_ablation_protocol
 from src.tabx_maicc.ablation import (
-    EVAL_VARIANTS, RTG_EVAL_TASKS, RTG_TRAIN_VERSION, check_baseline_metadata, get_rtg_targets, rtg_metadata,
+    EVAL_VARIANTS, RERANK_VARIANTS, RETRIEVAL_TOTALS, RTG_EVAL_TASKS, RTG_TRAIN_VERSION,
+    check_baseline_metadata, get_rtg_targets, rerank_metadata, retrieval_rates, rtg_metadata,
 )
 from src.tabx_maicc.data import digest
-from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, load_protocol, summarize, tabx_source
+from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, load_protocol, load_unit_types, summarize, tabx_source
 
 
 REPO = MAICC_ROOT / "TABX"
@@ -68,6 +69,24 @@ class TABXTaskBankTest(unittest.TestCase):
 
 
 class TABXEvaluationProtocolTest(unittest.TestCase):
+    def test_audit_unit_types_include_training_tasks_and_exclude_enemy_slots(self):
+        bank = {"tasks": [
+            {"task_id": 23, "scenario": {"teams": [[0], [1]], "unit_ids": [[0], [1]], "attack_types": [[0], [1]]}},
+            {"task_id": "777", "scenario": {"teams": [[0], [0]], "unit_ids": [[1], [2]], "attack_types": [[1], [0]]}},
+            {"task_id": "42", "scenario": {"teams": [[0]], "unit_ids": [[1]]}},
+            {"task_id": 11, "scenario": {"teams": [0, 0], "unit_ids": [None, 2], "attack_types": [0, 1]}},
+        ]}
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "bank.json"
+            path.write_text(json.dumps(bank))
+            types = load_unit_types(path, {"23", "777", "42", 11, "missing"})
+        self.assertEqual(types["23", 0], dict(unit_id=0, attack_type=0))
+        self.assertEqual(types["777", 1], dict(unit_id=2, attack_type=0))
+        self.assertNotIn(("23", 1), types)
+        self.assertNotIn(("42", 0), types)
+        self.assertNotIn(("11", 0), types)
+        self.assertEqual(types["11", 1], dict(unit_id=2, attack_type=1))
+
     def test_protocol_preserves_ordered_seed_groups(self):
         protocol = {"tabx_revision": REVISION, "physics": "default",
                     "tasks": [{"task": 42, "seeds": [103, 101, 104, 102]}]}
@@ -173,14 +192,15 @@ class TABXEvaluationProtocolTest(unittest.TestCase):
             check_baseline_metadata(dict(baseline, checkpoint_sha256="other"), candidate)
 
 
-class TABXRTGComparisonTest(unittest.TestCase):
+class TABXPairedComparisonTest(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.baseline = self.root / "A"
         self.baseline.mkdir()
-        base = dict(mode="evaluation", checkpoint="dt.pt", optimizer_step=126563, config={"max_return": 2.0},
+        config = dict(max_return=2., min_return=-2., return_weight=.8, n_candidates=50, k=2, episode_limit=512)
+        base = dict(mode="evaluation", checkpoint="dt.pt", optimizer_step=126563, config=config,
                     schema=[10, 378, 8], train_version=RTG_TRAIN_VERSION, action_labels="behavior",
                     index_version="index", enemy_policy="medium", task_bank_sha256="bank", tabx_revision=REVISION)
         original = dict(tabx_revision=REVISION, physics="default", tasks=[
@@ -189,17 +209,24 @@ class TABXRTGComparisonTest(unittest.TestCase):
         (self.baseline / "eval_protocol.json").write_text(json.dumps(original))
         self.plan = rtg_ablation_protocol(self.baseline)
         self.runs = []
-        for variant in ("C", "E", "C-RTG", "E-RTG"):
+        self.rerank_runs = []
+        for variant in ("C", "E", "C-RTG", "E-RTG", "C-Win", "C-Sim"):
             run = self.root / variant
             run.mkdir()
-            self.runs.append(run)
             dynamic = variant.endswith("-RTG")
+            rerank = variant in RERANK_VARIANTS
+            if not rerank:
+                self.runs.append(run)
+            if not dynamic:
+                self.rerank_runs.append(run)
             plan = self.plan if dynamic else original
             settings = asdict(EVAL_VARIANTS[variant])
             meta = dict(base, eval_variant=variant, **settings, checkpoint_sha256="weights")
-            if dynamic:
+            info = rerank_metadata(variant, config)
+            if dynamic or rerank:
                 targets = get_rtg_targets(variant, plan, RTG_TRAIN_VERSION)
                 meta.update(rtg_metadata(variant, targets, 2.0))
+                meta.update(info)
             (run / "run.json").write_text(json.dumps(meta))
             (run / "eval_protocol.json").write_text(json.dumps(plan))
             rows = []
@@ -215,12 +242,108 @@ class TABXRTGComparisonTest(unittest.TestCase):
                                episode_length=10, **{"return": float(win)})
                     if dynamic:
                         row.update(initial_rtg=targets[task], rtg_mode="high_win_p75", rtg_reference_variant=variant[0])
+                    elif rerank:
+                        row.update(initial_rtg=2., rtg_mode="fixed_max_return", rtg_reference_variant="C", **info)
+                        # Each task has one short query followed by 19 episodes with two full queries.
+                        short = number == 1
+                        n, hits = (1, 1) if short else (2, 4)
+                        totals = dict.fromkeys(RETRIEVAL_TOTALS, 0)
+                        totals.update(retrieval_queries=n, retrieved_count=hits, nonempty_queries=n,
+                                      candidate_count=hits, positive_candidates=hits, positive_hits=hits,
+                                      all_positive_queries=n, padding_hits=int(short),
+                                      retrieval_shortage_queries=int(short), full_topk_queries=n - int(short),
+                                      same_task_hits=int(short), cross_task_hits=hits - int(short),
+                                      win_sim_overlap_sum=n - int(short), win_sim_ordered_match_sum=n - int(short),
+                                      win_sim_top1_match_sum=n, similarity_sum=hits * .9, raw_return_sum=hits * 1.1)
+                        row.update(offline_hits=hits, online_hit_ratio=0., **totals, **retrieval_rates(totals))
+                    elif variant == "C":
+                        row.update(offline_hits=2, retrieved_count=2, online_hit_ratio=0.)
                     rows.append(row)
             (run / "episodes.jsonl").write_text("\n".join(map(json.dumps, rows)))
-            if dynamic:
+            if dynamic or rerank:
                 summary = dict(eval_variant=variant, episodes=len(rows), wins=sum(r["win"] for r in rows),
-                               rtg=meta["rtg"], rtg_targets_version=meta["rtg_targets_version"])
+                               rtg=meta["rtg"], rtg_targets_version=meta["rtg_targets_version"], **info)
                 (run / "eval_summary.json").write_text(json.dumps(summary))
+
+    def test_rerank_protocol_legacy_defaults_and_weighted_exports(self):
+        plan, runs = load_runs(self.baseline, self.rerank_runs, rerank=True)
+        self.assertEqual(plan, ablation_protocol(self.baseline))
+        self.assertEqual(set(runs), {"C", "E", "C-Win", "C-Sim"})
+        self.assertTrue(all(len(rows) == 120 and ("208", 120) in rows for rows in runs.values()))
+        for variant, mode, weight in (("C", "continuous", .8), ("E", None, None),
+                                      ("C-Win", "win_sign", .8), ("C-Sim", "similarity_only", 0.)):
+            row = runs[variant]["208", 120]
+            self.assertEqual((row["rerank_mode"], row["rerank_return_weight"]), (mode, weight))
+            self.assertEqual((row["rtg_mode"], row["initial_rtg"]), ("fixed_max_return", 2.))
+        base = json.loads((self.baseline / "run.json").read_text())
+        for variant in RERANK_VARIANTS:
+            with patch("builtins.print") as output:
+                print_ablation_plan(variant, plan, base)
+            self.assertIn("Task 208", str(output.call_args_list))
+            self.assertIn(RERANK_VARIANTS[variant], str(output.call_args_list))
+            report(self.root / variant, plan, variant)
+        self.assertEqual(base["config"]["return_weight"], .8)
+
+        output = self.root / "reports"
+        argv = ["compare", "--rerank", "--no-plots", "--baseline", str(self.baseline), "--runs",
+                *map(str, self.rerank_runs), "--output", str(output)]
+        with patch("sys.argv", argv), patch("compare_ablation.plots") as plots:
+            compare()
+            plots.assert_not_called()
+
+        def read_csv(name):
+            with (output / name).open(encoding="utf-8-sig") as stream:
+                return list(csv.DictReader(stream))
+
+        self.assertEqual(len(read_csv("paired_episodes.csv")), 720)
+        pairs = read_csv("paired_comparison.csv")
+        self.assertEqual([(r["reference"], r["variant"]) for r in pairs], list(RERANK_PAIRS))
+        for name in ("without_657.csv", "without_5110.csv"):
+            self.assertEqual([r["episodes"] for r in read_csv(name)], ["100"] * 4)
+        summary = {r["variant"]: r for r in read_csv("retrieval_summary.csv")}
+        self.assertEqual(summary["C"]["retrieval_same_task_ratio"], "")
+        self.assertEqual(summary["E"]["retrieval_positive_ratio"], "")
+        self.assertEqual(summary["C-Sim"]["retrieval_same_unit_type_ratio"], "")
+        self.assertAlmostEqual(float(summary["C-Win"]["retrieval_same_task_ratio"]), 1 / 77)
+        self.assertEqual(len(read_csv("retrieval_by_task.csv")), 24)
+        overlaps = read_csv("retrieval_overlap.csv")
+        self.assertEqual({r["query_variant"] for r in overlaps}, set(RERANK_VARIANTS))
+        self.assertTrue(all(r["comparison_scope"] == "same_query_candidates" for r in overlaps))
+        self.assertTrue(all(float(r["win_sim_overlap"]) == 1. for r in overlaps))
+
+    def test_rerank_rejects_wrong_mode_or_incomplete_results(self):
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            load_runs(self.baseline, self.rerank_runs, rtg=True, rerank=True)
+        with self.assertRaisesRegex(ValueError, "requires C"):
+            load_runs(self.baseline, self.rerank_runs[:-1], rerank=True)
+        with self.assertRaisesRegex(ValueError, "distinct evaluations"):
+            load_runs(self.baseline, self.rerank_runs + [self.root / "C-RTG"], rerank=True)
+        run = self.root / "C-Sim"
+        for name, field in (("run.json", "rerank_mode"), ("eval_summary.json", "rerank_return_weight"),
+                            ("run.json", "rtg"), ("run.json", "rerank_version")):
+            path = run / name
+            old = path.read_text()
+            meta = json.loads(old)
+            del meta[field]
+            path.write_text(json.dumps(meta))
+            with self.subTest(name=name, field=field), self.assertRaisesRegex(ValueError, field):
+                load_runs(self.baseline, self.rerank_runs, rerank=True)
+            path.write_text(old)
+        path = run / "episodes.jsonl"
+        original = path.read_text().splitlines()
+        for field, value in (("rerank_mode", "win_sign"), ("rerank_version", None), ("initial_rtg", 1.617),
+                             ("online_hits", 1), ("sampling_probability", .1), ("padding_hits", 0),
+                             ("retrieval_queries", 0), ("offline_hits", 0), ("win_sim_overlap", .5)):
+            row = json.loads(original[0])
+            if value is None:
+                del row[field]
+            else:
+                row[field] = value
+            path.write_text("\n".join([json.dumps(row), *original[1:]]))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                load_runs(self.baseline, self.rerank_runs, rerank=True)
+            with self.assertRaises(ValueError):
+                report(run, ablation_protocol(self.baseline), "C-Sim")
 
     def test_rtg_comparison_pairs_and_exports_only_matched_tasks(self):
         plan, runs = load_runs(self.baseline, self.runs, rtg=True)

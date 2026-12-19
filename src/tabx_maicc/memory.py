@@ -1,5 +1,6 @@
-"""Versioned DEM embeddings and original MAICC cosine/return reranking."""
+"""Versioned DEM embeddings and MAICC retrieval."""
 
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -12,6 +13,10 @@ import faiss
 import numpy as np
 import torch as th
 
+from .ablation import (
+    OVERLAP_FIELDS, RERANK_COMPARISONS, RERANK_CONTINUOUS, RERANK_MODES, RERANK_SIMILARITY,
+    RERANK_WIN_SIGN, RETRIEVAL_TOTALS, TOP1_FIELDS, get_rerank_mode, retrieval_rates,
+)
 from .data import BUCKETS, Trajectory, collate, digest, trajectory_features
 
 
@@ -31,6 +36,110 @@ class Query:
     t: int
     source: int = -1
     order_seed: int | None = None
+
+
+def offline_eval_scores(similarities, raw_returns, config, mode=RERANK_CONTINUOUS):
+    """Score the existing FAISS shortlist without changing either input."""
+    score = (similarities + 1) / 2
+    if mode == RERANK_SIMILARITY:
+        return score
+    if mode == RERANK_WIN_SIGN:
+        ranking_returns = np.sign(raw_returns)
+    elif mode == RERANK_CONTINUOUS:
+        ranking_returns = raw_returns
+    else:
+        raise ValueError(f"Unknown offline rerank mode: {mode}")
+    minimum = config["min_return"]
+    span = config["max_return"] - minimum
+    if span <= 0:
+        raise ValueError("Invalid return range")
+    score += config["return_weight"] * (ranking_returns - minimum) / span
+    return score
+
+
+class RerankAudit:
+    """Collect one episode of same-query comparisons without loading extra trajectories."""
+
+    def __init__(self, variant, task, seed, unit_types=None):
+        self.variant, self.task, self.seed = variant, str(task), seed
+        self.mode = get_rerank_mode(variant)
+        self.unit_types = unit_types or {}
+        self.rows = []
+
+    def record(self, memory, query, candidates, similarities, raw_returns, score, hits):
+        k = memory.config["k"]
+        count = len(candidates)
+        positive = int(np.count_nonzero(raw_returns > 0))
+        rankings = {}
+        for mode in RERANK_MODES:
+            if mode == self.mode:
+                selected = hits
+            else:
+                other = offline_eval_scores(similarities, raw_returns, memory.config, mode)
+                selected = np.argsort(-other)[:k]
+            rankings[mode] = [tuple(map(int, candidates[i])) for i in selected]
+
+        matches = {}
+        for name, first, second in RERANK_COMPARISONS:
+            a, b = rankings[first], rankings[second]
+            matches[f"{name}_top1_match"] = a[0] == b[0] if count else None
+            matches[f"{name}_overlap"] = len(set(a) & set(b)) / k if count >= k else None
+        matches["win_sim_ordered_match"] = (rankings[RERANK_WIN_SIGN] == rankings[RERANK_SIMILARITY]
+                                            if count >= k else None)
+
+        selected_hits = []
+        for rank, i in enumerate(hits, 1):
+            source, agent = rankings[self.mode][rank - 1]
+            episode = memory.records.episodes[source]
+            slot = int(episode.columns[agent])
+            task = str(episode.task)
+            parts = episode.key.split("/", 3)
+            tier = parts[2] if len(parts) == 4 and parts[:2] == ["h5", task] else None
+            raw = float(raw_returns[i])
+            ranking_return = None if self.mode == RERANK_SIMILARITY else raw
+            if self.mode == RERANK_WIN_SIGN:
+                ranking_return = float(np.sign(raw))
+            selected_hits.append(dict(
+                rank=rank, source_task=task, source_episode=source, source_key=episode.key,
+                source_agent=agent, source_slot=slot, source_tier=tier,
+                source_unit_type=self.unit_types.get((task, slot)), similarity=float(similarities[i]),
+                raw_return=raw, ranking_return=ranking_return, score=float(score[i])))
+        self.rows.append(dict(
+            eval_variant=self.variant, rerank_mode=self.mode, task=self.task, seed=self.seed,
+            timestep=query.t, query_agent=query.agent, query_unit_type=self.unit_types.get((self.task, query.agent)),
+            candidate_count=count, positive_candidates=positive, padding_hits=k - len(hits),
+            candidate_positive_ratio=positive / count if count else None,
+            candidate_all_positive=positive == count if count else None,
+            topk_by_mode=rankings, selected_hits=selected_hits, **matches))
+
+    def summary(self):
+        totals = Counter(retrieval_queries=len(self.rows))
+        for row in self.rows:
+            totals["padding_hits"] += row["padding_hits"]
+            totals["retrieval_shortage_queries"] += row["padding_hits"] > 0
+            totals["nonempty_queries"] += row["candidate_count"] > 0
+            totals["full_topk_queries"] += row["padding_hits"] == 0
+            totals["candidate_count"] += row["candidate_count"]
+            totals["positive_candidates"] += row["positive_candidates"]
+            totals["all_positive_queries"] += bool(row["candidate_all_positive"])
+            for name in TOP1_FIELDS + OVERLAP_FIELDS:
+                totals[f"{name}_sum"] += row[name] or 0
+            for hit in row["selected_hits"]:
+                totals["retrieved_count"] += 1
+                totals["positive_hits"] += hit["raw_return"] > 0
+                totals["negative_hits"] += hit["raw_return"] < 0
+                totals["same_task_hits"] += hit["source_task"] == self.task
+                totals["cross_task_hits"] += hit["source_task"] != self.task
+                totals["similarity_sum"] += hit["similarity"]
+                totals["raw_return_sum"] += hit["raw_return"]
+                if row["query_unit_type"] is not None and hit["source_unit_type"] is not None:
+                    totals["known_unit_type_hits"] += 1
+                    totals["same_unit_type_hits"] += row["query_unit_type"] == hit["source_unit_type"]
+                if hit["source_tier"] in ("high", "half"):
+                    totals["known_tier_hits"] += 1
+                    totals[hit["source_tier"] + "_tier_hits"] += 1
+        totals["different_unit_type_hits"] = totals["known_unit_type_hits"] - totals["same_unit_type_hits"]
+        return {**{name: totals[name] for name in RETRIEVAL_TOTALS}, **retrieval_rates(totals)}
 
 
 class Memory:
@@ -137,12 +246,22 @@ class Memory:
         scores = (individual[0, :-1] * episode.alive[:-1]).sum(axis=0)
         self.online.append((episode, keys[0], scores))
 
-    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None):
+    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None, *,
+                 rerank_mode=RERANK_CONTINUOUS, rerank_audit=None):
+        if rerank_mode not in RERANK_MODES:
+            raise ValueError(f"Invalid rerank mode: {rerank_mode}")
+        reranking = rerank_mode != RERANK_CONTINUOUS or rerank_audit is not None
+        if reranking and online_limit:
+            raise ValueError("Reranking ablations require offline-only memory")
+        if rerank_audit is not None and rerank_audit.mode != rerank_mode:
+            raise ValueError("Retrieval audit and rerank mode differ")
         k = self.config["k"]
         exclude_self = self.config.get("exclude_query_episode") if exclude_self is None else exclude_self
         all_contexts = []
         faiss_start = len(latency.samples["faiss_query"]) if latency else 0
         for query, key in zip(queries, embeddings):
+            if reranking and query.source >= 0:
+                raise ValueError("Reranking ablations cannot be used for training queries")
             t = query.t
             prefix = f"{BUCKETS[t // 128]}/"
             hits = []
@@ -174,16 +293,23 @@ class Memory:
                         qualified = sources[ids, 0] != query.source
                         similarities, ids = similarities[qualified][:pool], ids[qualified][:pool]
                     available = returns[ids] if online else self.returns[sources[ids, 0]]
-                    score = (similarities + 1) / 2
                     if query.source >= 0:
+                        score = (similarities + 1) / 2
                         score += (similarities < self.config["max_similarity"]) & (available <= query.trajectory.rewards.sum())
-                    else:
+                    elif online:
+                        score = (similarities + 1) / 2
                         span = self.config["max_return"] - self.config["min_return"]
                         score += self.config["return_weight"] * (available - self.config["min_return"]) / span
-                        if online:
-                            score += self.config["individual_return_weight"] * (
-                                individuals[ids] * query.trajectory.obs.shape[1] - self.config["min_return"]) / span
+                        score += self.config["individual_return_weight"] * (
+                            individuals[ids] * query.trajectory.obs.shape[1] - self.config["min_return"]) / span
+                    else:
+                        score = offline_eval_scores(similarities, available, self.config, rerank_mode)
                     hits = np.argsort(-score)[:k]
+                elif rerank_audit is not None:
+                    ids = np.empty(0, dtype=np.int64)
+                    similarities = available = score = np.empty(0, dtype=np.float32)
+            if rerank_audit is not None:
+                rerank_audit.record(self, query, sources[ids], similarities, available, score, hits)
             metrics.add(prefix + "queries", 1)
             metrics.add(prefix + "valid_candidates", eligible, 1)
             metrics.add(prefix + "offline_candidates", self.offsets[t + 1] - self.offsets[t], 1)

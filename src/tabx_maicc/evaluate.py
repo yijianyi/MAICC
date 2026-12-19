@@ -12,15 +12,47 @@ import torch as th
 
 from src.components.epsilon_schedules import DecayThenFlatSchedule
 
-from .ablation import EVAL_VARIANTS, FIXED_RTG_MODE, RTG_MODE, RTG_VARIANTS
+from .ablation import (
+    EVAL_VARIANTS, FIXED_RTG_MODE, RERANK_VARIANTS, RTG_MODE, RTG_VARIANTS,
+    get_rerank_mode, reference_variant, rerank_metadata,
+)
 from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
-from .memory import Query, decision_batch
+from .memory import Query, RerankAudit, decision_batch
 from .metrics import Latency, Metrics, append_json
 from .tabx_tasks import load_task_params
 
 
 MAICC_ROOT = Path(__file__).resolve().parents[2]
 ENEMY_POLICY = "medium"
+
+
+def load_unit_types(bank_path, task_ids):
+    """Look up original ally slots, including training tasks outside the rollout protocol."""
+    def slot_value(value):
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        return value if type(value) is int else None
+
+    with Path(bank_path).open(encoding="utf-8") as stream:
+        bank = json.load(stream)
+    task_ids = set(map(str, task_ids))
+    types = {}
+    for task in bank["tasks"]:
+        task_id = str(task["task_id"])
+        if task_id not in task_ids:
+            continue
+        scenario = task.get("scenario") or {}
+        columns = [scenario.get(key) for key in ("teams", "unit_ids", "attack_types")]
+        if not all(isinstance(col, list) for col in columns) or len({len(col) for col in columns}) != 1:
+            continue
+        # TABX pads allies after the original contiguous team-0 block.
+        for slot, values in enumerate(zip(*columns)):
+            team, unit, attack = map(slot_value, values)
+            if team != 0:
+                break
+            if unit is not None and attack is not None:
+                types[task_id, slot] = dict(unit_id=unit, attack_type=attack)
+    return types
 
 
 def tabx_source(repo, protocol_revision):
@@ -182,8 +214,13 @@ def soft_policy_actions(logits, legal, epsilon, draws):
 
 @th.inference_mode()
 def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory, variant="A", *,
-             rtg_targets=None):
+             rtg_targets=None, unit_types=None):
+    rerank_mode = get_rerank_mode(variant)
     settings = EVAL_VARIANTS[variant]
+    audit_enabled = variant in RERANK_VARIANTS
+    if audit_enabled and (not settings.offline_memory or settings.online_memory or settings.action_mode != "greedy"
+                          or rtg_targets is not None or config["max_return"] != 2.0):
+        raise ValueError("Invalid reranking ablation settings")
     dynamic_rtg = variant in RTG_VARIANTS
     if dynamic_rtg != (rtg_targets is not None):
         raise ValueError("RTG targets and evaluation variant are inconsistent")
@@ -191,9 +228,9 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
         for case in protocol["tasks"]:
             if rtg_targets.get(str(case["task"])) is None:
                 raise ValueError(f"Missing initial RTG for task {case['task']}")
-    variant_metadata = dict(eval_variant=variant, **asdict(settings),
+    variant_metadata = dict(eval_variant=variant, **asdict(settings), **rerank_metadata(variant, config),
                             rtg_mode=RTG_MODE if dynamic_rtg else FIXED_RTG_MODE,
-                            rtg_reference_variant=RTG_VARIANTS.get(variant, variant))
+                            rtg_reference_variant=reference_variant(variant))
     model.eval()
     latency, retrieval = Latency(device), Metrics()
     rows = []
@@ -211,6 +248,7 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
             epsilon = 0.0 if settings.action_mode == "greedy" else float(schedule.eval((number - 1) / len(seeds)))
             online_size = len(memory.online)
             episode_retrieval = Metrics()
+            episode_audit = RerankAudit(variant, task, seed, unit_types) if audit_enabled else None
             env.reset(task, seed)
             observations, action_history, rewards, terminal, alive_history = [], [], [], [], []
             for t in range(limit):
@@ -233,8 +271,9 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                     if settings.offline_memory:
                         with latency.measure("dem_encode", cuda=True):
                             keys, _ = memory.encode_episodes(model, [ep], online_query=True)
-                        contexts = memory.retrieve(queries, keys[0, t, agents], episode_retrieval,
-                                                   online_limit=online_limit, rng=rng, latency=latency)
+                        contexts = memory.retrieve(
+                            queries, keys[0, t, agents], episode_retrieval, online_limit=online_limit,
+                            rng=rng, latency=latency, rerank_mode=rerank_mode, rerank_audit=episode_audit)
                         retrieval.add(prefix + "/dem_input_tokens", len(alive) * (t + 1) * 3)
                         retrieval.add(prefix + "/dem_valid_tokens", ep.alive.sum() * 3)
                     else:
@@ -279,6 +318,14 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                        action_trace_sha256=sha256(np.asarray(action_history, dtype="<i8").tobytes()).hexdigest(),
                        win=win, episode_length=len(rewards), timeout=timeout, index_version=memory.version,
                        **{"return": sum(rewards)})
+            if episode_audit is not None:
+                stats = episode_audit.summary()
+                if stats["retrieved_count"] != row["retrieved_count"]:
+                    raise ValueError("Audit and retrieval hit counts differ")
+                row.update(stats)
+                with (directory / "retrieval_audit.jsonl").open("a", encoding="utf-8") as stream:
+                    for record in episode_audit.rows:
+                        stream.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
             append_json(directory / "episodes.jsonl", row)
             rows.append(row)
     memory.online.clear()

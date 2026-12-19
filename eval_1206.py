@@ -12,7 +12,8 @@ import sys
 from tempfile import mkdtemp
 
 from src.tabx_maicc.ablation import (
-    EVAL_VARIANTS, RTG_EVAL_TASKS, RTG_VARIANTS, check_episode_rtg, get_rtg_targets, rtg_metadata,
+    EVAL_VARIANTS, RERANK_VARIANTS, RTG_EVAL_TASKS, RTG_VARIANTS, check_episode_rtg,
+    check_rerank_results, get_rtg_targets, rerank_metadata, rtg_metadata,
 )
 
 
@@ -103,6 +104,11 @@ def print_ablation_plan(variant, plan, baseline):
           f"RTG mode: {rtg['mode']}\nCheckpoint step: {baseline['optimizer_step']}\n"
           f"Offline memory: {settings.offline_memory}\nOnline memory: {settings.online_memory}\n"
           f"Action mode: {settings.action_mode}")
+    if variant in RERANK_VARIANTS:
+        info = rerank_metadata(variant, baseline["config"])
+        print(f"Initial RTG: {maximum:.3f}\nRerank mode: {info['rerank_mode']}\n"
+              f"Effective return weight: {info['rerank_return_weight']}\n"
+              f"Candidates: {info['rerank_n_candidates']}\nTop-K: {info['rerank_k']}")
     for case in plan["tasks"]:
         task = case["task"]
         initial = targets[task] if targets is not None else maximum
@@ -113,20 +119,23 @@ def report(out, plan, variant="A"):
     summary_path, = out.rglob("eval_summary.json")
     summary = read(summary_path)
     run = read(summary_path.parent / "run.json")
-    maximum = run["config"]["max_return"]
-    targets = get_rtg_targets(variant, plan, run["train_version"])
-    expected_meta = dict(eval_variant=variant, **rtg_metadata(variant, targets, maximum))
-    if any(meta.get(k) != v for meta in (run, summary) for k, v in expected_meta.items()):
-        raise SystemExit("评估编号或 RTG 元数据和计划不一致。")
     with (summary_path.parent / "episodes.jsonl").open(encoding="utf-8") as stream:
         episodes = [json.loads(line) for line in stream if line.strip()]
     expected = [(t["task"], seed, i) for t in plan["tasks"] for i, seed in enumerate(t["seeds"], 1)]
     if [(str(e["task"]), e["seed"], e["task_episode"]) for e in episodes] != expected:
         raise SystemExit("对局记录和评估协议不一致，请检查输出。")
-    for row in episodes:
-        check_episode_rtg(row, variant, expected_meta["rtg"])
-    if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
-        raise SystemExit("对局记录和胜率汇总不一致。")
+    if variant in RERANK_VARIANTS:
+        check_rerank_results(variant, run, summary, episodes)
+    else:
+        maximum = run["config"]["max_return"]
+        targets = get_rtg_targets(variant, plan, run["train_version"])
+        expected_meta = dict(eval_variant=variant, **rtg_metadata(variant, targets, maximum))
+        if any(meta.get(k) != v for meta in (run, summary) for k, v in expected_meta.items()):
+            raise SystemExit("评估编号或 RTG 元数据和计划不一致。")
+        for row in episodes:
+            check_episode_rtg(row, variant, expected_meta["rtg"])
+        if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
+            raise SystemExit("对局记录和胜率汇总不一致。")
     with (out / "metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow(["task", "episodes", "wins", "win_rate", "mean_return", "mean_length",

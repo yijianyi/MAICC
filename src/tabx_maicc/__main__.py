@@ -17,9 +17,9 @@ import torch.distributed as dist
 import yaml
 
 from src.utils.logging import Logger, get_logger
-from .ablation import EVAL_VARIANTS, check_baseline_metadata, get_rtg_targets, rtg_metadata
+from .ablation import EVAL_VARIANTS, check_baseline_metadata, get_rtg_targets, rerank_metadata, rtg_metadata
 from .data import Records, digest, fit_observation_scale
-from .evaluate import TABXRollout, load_protocol, rollouts
+from .evaluate import TABXRollout, load_protocol, load_unit_types, rollouts
 from .h5_records import discover_h5_inputs, file_digest, verify_h5_shard
 from .memory import Memory, retrieval_preflight
 from .metrics import append_json
@@ -357,11 +357,16 @@ def evaluate_checkpoint(args, device):
     protocol = load_protocol(args.eval_protocol)
     rtg_targets = get_rtg_targets(args.eval_variant, protocol, train.version)
     rtg_info = rtg_metadata(args.eval_variant, rtg_targets, config["max_return"])
+    rerank_info = rerank_metadata(args.eval_variant, config)
+    unit_types = None
+    if rerank_info:
+        tasks = set(train.by_task) | {case["task"] for case in protocol["tasks"]}
+        unit_types = load_unit_types(args.task_bank, tasks)
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema,
                       config["episode_limit"], train.observation_scale)
     metadata = {
-        "mode": "evaluation", "eval_variant": args.eval_variant, **asdict(settings), **rtg_info,
+        "mode": "evaluation", "eval_variant": args.eval_variant, **asdict(settings), **rtg_info, **rerank_info,
         "checkpoint": str(checkpoint_path), "checkpoint_sha256": file_digest(checkpoint_path),
         "optimizer_step": state["state"]["optimizer_step"],
         "config": config, "schema": list(train.schema), "train_version": train.version, "action_labels": labels,
@@ -385,9 +390,9 @@ def evaluate_checkpoint(args, device):
     step = state["state"]["optimizer_step"]
     summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
                                            checkpoint_path, step, run_dir, variant=args.eval_variant,
-                                           rtg_targets=rtg_targets)
+                                           rtg_targets=rtg_targets, unit_types=unit_types)
     write_json(run_dir / "eval_summary.json", {
-        **summary, **rtg_info, "eval_variant": args.eval_variant, "checkpoint": str(checkpoint_path),
+        **summary, **rtg_info, **rerank_info, "eval_variant": args.eval_variant, "checkpoint": str(checkpoint_path),
         "enemy_policy": env.enemy_policy,
         "latency": latency, "retrieval": retrieval.scalars(),
     })
