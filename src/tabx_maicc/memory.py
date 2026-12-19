@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
+from numbers import Real
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -231,8 +232,16 @@ class Memory:
         return self.records.load(source)
 
 
-def decision_batch(queries, contexts, config, device, evaluation=False, no_context=False):
+def decision_batch(queries, contexts, config, device, evaluation=False, no_context=False, *, query_initial_rtg=None):
     """Compact context padding while preserving the original token positions."""
+    maximum = config["max_return"]
+    if query_initial_rtg is not None:
+        if not evaluation:
+            raise ValueError("query_initial_rtg is only valid during evaluation")
+        if (not isinstance(query_initial_rtg, Real) or isinstance(query_initial_rtg, bool)
+                or not np.isfinite(query_initial_rtg) or not 0 < query_initial_rtg <= maximum):
+            raise ValueError(f"Invalid query initial RTG: {query_initial_rtg}")
+    live_initial_rtg = maximum if query_initial_rtg is None else float(query_initial_rtg)
     k, limit = config["k"], config["episode_limit"]
     lengths = [0 if no_context else max((row[i][0].length for row in contexts if len(row) > i), default=0)
                for i in range(k)]
@@ -257,10 +266,10 @@ def decision_batch(queries, contexts, config, device, evaluation=False, no_conte
         cumulative = rewards.cumsum()
         reward_before = np.r_[0, cumulative[:-1]]
         online_query = query and evaluation
-        initial = config["max_return"] if online_query else ep.rewards.sum()
+        initial = live_initial_rtg if online_query else ep.rewards.sum()
         rtg[i, slc, 0] = initial - reward_before
-        completion = ((initial - cumulative) < 0.01 if online_query
-                      else cumulative > config["max_return"] - 0.1)
+        # Completion always uses the environment maximum, even with a lower DT target.
+        completion = ((maximum - cumulative) < 0.01 if online_query else cumulative > maximum - 0.1)
         post[i, slc, 0] = rewards
         post[i, slc, 1] = ep.terminated[:stop]
         post[i, slc, 2] = completion

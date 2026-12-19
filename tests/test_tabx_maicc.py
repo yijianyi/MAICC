@@ -12,6 +12,7 @@ import torch as th
 import yaml
 
 from src.modules.agents.transformer_agent import TransformerAgent
+from src.tabx_maicc.ablation import RTG_TRAIN_VERSION, get_rtg_targets
 from src.tabx_maicc.data import Records, Trajectory, collate, fit_observation_scale, preprocess_obs, trajectory_features
 from src.tabx_maicc.__main__ import arguments
 from src.tabx_maicc.evaluate import rollouts, soft_policy_actions
@@ -100,12 +101,51 @@ class TABXMAICCTest(unittest.TestCase):
         for feature in (2, 6):
             th.testing.assert_close(inputs[feature][:, -2:], ablated[feature], rtol=0, atol=0)
         self.assertEqual(inputs[2][0, -1, 2].item(), 0)
-        # Live completion occurs only below remaining RTG 0.01, and current post is unknown.
+        # Live completion uses the gap to max_return, and current post is unknown.
         query = episode(4)
         query.rewards[:] = [1.95, 0.045, 0, 0]
         live, _, _ = decision_batch([Query(query, 0, 3)], [[]], config, DEVICE, evaluation=True)
         self.assertEqual(live[2][0, :, 2].tolist(), [0, 1, 1, 0])
         th.testing.assert_close(live[-1][0, :, 0], th.tensor([2., .05, .005, .005]), atol=1e-6, rtol=0)
+
+    def test_dynamic_rtg_changes_only_live_query_returns(self):
+        config = settings(episode_limit=4)
+        context, query = episode(2), episode(4)
+        context.rewards[:] = [.5, -.25]
+        args = ([Query(query, 0, 3)], [[(context, 0)]], config, DEVICE)
+        for rewards, fixed, dynamic, completion in (
+            ([.25, -.10, .20, 0.], [2., 1.75, 1.85, 1.65], [1.258, 1.008, 1.108, .908], [0, 0, 0, 0]),
+            ([-1., .25, .25, 0.], [2., 3., 2.75, 2.5], [1.258, 2.258, 2.008, 1.758], [0, 0, 0, 0]),
+            ([1.95, .045, 0., 0.], [2., .05, .005, .005], [1.258, -.692, -.737, -.737], [0, 1, 1, 0]),
+        ):
+            with self.subTest(rewards=rewards):
+                query.rewards[:] = rewards
+                base, tokens, valid = decision_batch(*args, evaluation=True)
+                changed, count, mask = decision_batch(*args, evaluation=True, query_initial_rtg=1.258)
+                self.assertEqual(count, tokens)
+                np.testing.assert_array_equal(mask, valid)
+                for first, second in zip(base[:-1], changed[:-1]):
+                    th.testing.assert_close(first, second, rtol=0, atol=0)
+                self.assertEqual(changed[2][0, -4:, 2].tolist(), completion)
+                th.testing.assert_close(changed[-1][:, :2], base[-1][:, :2], rtol=0, atol=0)
+                for inputs, expected in ((base, fixed), (changed, dynamic)):
+                    th.testing.assert_close(inputs[-1][0, :, 0], th.tensor([.25, -.25, *expected]),
+                                            atol=1e-6, rtol=0)
+        self.assertEqual(config["max_return"], 2.0)
+
+    def test_reject_invalid_query_targets_and_variant_mismatches(self):
+        args = ([Query(episode(1), 0, 0)], [[]], settings(), DEVICE)
+        with self.assertRaisesRegex(ValueError, "only valid during evaluation"):
+            decision_batch(*args, query_initial_rtg=1.258)
+        for target in (0, -1., 2.001, np.nan, np.inf, True, "1.258"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Invalid query initial RTG"):
+                decision_batch(*args, evaluation=True, query_initial_rtg=target)
+        for variant, targets in (("C-RTG", None), ("E-RTG", None), ("C", {"23": 1.617}), ("E", {})):
+            with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "inconsistent"):
+                rollouts(None, None, {}, None, {}, DEVICE, None, 0, None, variant, rtg_targets=targets)
+        plan = {"tasks": [{"task": "23"}, {"task": "657"}]}
+        with self.assertRaisesRegex(ValueError, "Missing initial RTG for task 657"):
+            rollouts(None, None, {}, None, plan, DEVICE, None, 0, None, "C-RTG", rtg_targets={"23": 1.617})
 
     def test_legal_soft_policies(self):
         logits = th.tensor([[4., 100., 3.], [0., 100., 3.]])
@@ -119,8 +159,9 @@ class TABXMAICCTest(unittest.TestCase):
                 "--task-bank", "tasks.json", "--eval-protocol", "protocol.json"]
         with patch("sys.argv", argv):
             self.assertEqual(arguments().eval_variant, "A")
-        with patch("sys.argv", argv + ["--eval-variant", "E"]):
-            self.assertEqual(arguments().eval_variant, "E")
+        for variant in ("E", "C-RTG", "E-RTG"):
+            with patch("sys.argv", argv + ["--eval-variant", variant]):
+                self.assertEqual(arguments().eval_variant, variant)
         with patch("sys.argv", argv[:3] + ["--eval-variant", "E"]), patch("sys.stderr") as stderr:
             with self.assertRaises(SystemExit):
                 arguments()
@@ -128,7 +169,7 @@ class TABXMAICCTest(unittest.TestCase):
 
     def test_rollout_ablation_modes_and_task_isolation(self):
         config = settings(episode_limit=2, k=2)
-        protocol = {"tasks": [{"task": task, "seeds": [101, 102, 103]} for task in ("a", "b")]}
+        protocol = {"tasks": [{"task": task, "seeds": [101, 102, 103]} for task in ("23", "657")]}
 
         def rollout(variant):
             model = Mock(return_value=th.tensor([[1., 100., 2.]]))
@@ -152,28 +193,40 @@ class TABXMAICCTest(unittest.TestCase):
             with TemporaryDirectory() as temp:
                 path = Path(temp)
                 options = {} if variant == "A" else {"variant": variant}
+                dynamic = variant in ("C-RTG", "E-RTG")
+                if dynamic:
+                    options["rtg_targets"] = get_rtg_targets(variant, protocol, RTG_TRAIN_VERSION)
                 summary, latency, retrieval = rollouts(model, memory, config, env, protocol, DEVICE,
                                                        "checkpoint.pt", 126563, path, **options)
                 rows = [json.loads(line) for line in (path / "episodes.jsonl").read_text().splitlines()]
-            offline = variant != "E"
+            offline = variant not in ("E", "E-RTG")
             online = variant in ("A", "D")
-            greedy = variant in ("C", "D", "E")
+            greedy = variant in ("C", "D", "E") or dynamic
             self.assertEqual(summary["wins"], 6)
             self.assertTrue(all(row["win"] and row["timeout"] for row in rows))
             self.assertEqual(memory.online, [])
             self.assertEqual(memory.insert.call_count, 4 if online else 0)
             self.assertEqual(memory.retrieve.call_count, 12 if offline else 0)
             self.assertEqual(memory.encode_episodes.call_count, 12 if offline else 0)
+            for call in memory.encode_episodes.call_args_list:
+                self.assertEqual(call.kwargs, {"online_query": True})
             self.assertEqual({call.kwargs["online_limit"] for call in memory.retrieve.call_args_list},
                              {3 if online else 0} if offline else set())
             self.assertEqual([row["online_memory_size"] for row in rows], [0, 1, 2] * 2 if online else [0] * 6)
             self.assertEqual([row["online_inserted"] for row in rows], [online, online, False] * 2)
             self.assertEqual([row["online_hits"] for row in rows], [0, 0, 2] * 2 if online else [0] * 6)
             self.assertTrue(all(row["retrieved_count"] == (2 if offline else 0) for row in rows))
-            for row in rows:
+            for i, row in enumerate(rows):
                 self.assertEqual(row["offline_hits"], row["retrieved_count"] - row["online_hits"])
                 self.assertEqual(row["eval_variant"], variant)
                 self.assertEqual(row["online_hit_ratio"], row["online_hits"] / 2 if offline else None)
+                target = {"23": 1.617, "657": 1.258}[row["task"]] if dynamic else 2.0
+                self.assertEqual(row["initial_rtg"], target)
+                self.assertEqual(row["rtg_mode"], "high_win_p75" if dynamic else "fixed_max_return")
+                self.assertEqual(row["rtg_reference_variant"], variant.removesuffix("-RTG"))
+                first, second = model.call_args_list[2 * i:2 * i + 2]
+                th.testing.assert_close(first.args[-1][0, -1, 0], th.tensor(target))
+                th.testing.assert_close(second.args[-1][0, -2:, 0], th.tensor([target, target - .25]))
             probabilities = [row["sampling_probability"] for row in rows[:3]]
             np.testing.assert_allclose(probabilities, [0., 0., 0.] if greedy else [1., .1, .01])
             for call in env.actions.call_args_list:
@@ -183,16 +236,15 @@ class TABXMAICCTest(unittest.TestCase):
             if not offline:
                 self.assertNotIn("dem_encode", latency)
                 self.assertFalse(any("dem_" in key for key in retrieval.scalars()))
-                _, obs, actions, post, _, positions, _, rtg = model.call_args.args
+                _, obs, actions, post, _, positions, _, _ = model.call_args.args
                 self.assertEqual(positions.tolist(), [4, 5])
                 self.assertEqual(obs.shape[1], 2)
                 self.assertEqual(actions[0, 0].item(), 2)
                 self.assertEqual(post[0, 0, 0].item(), 0.25)
-                th.testing.assert_close(rtg[0, :, 0], th.tensor([2., 1.75]))
             return [row["action_trace_sha256"] for row in rows if row["task_episode"] <= 2]
 
         traces = {}
-        for variant in "ABCDE":
+        for variant in (*"ABCDE", "C-RTG", "E-RTG"):
             with self.subTest(variant=variant):
                 traces[variant] = rollout(variant)
         if {"A", "B"} <= traces.keys():

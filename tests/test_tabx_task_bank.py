@@ -1,16 +1,22 @@
 """Regression checks for adapting task JSON to the official TABX submodule."""
 
+import csv
+from dataclasses import asdict
 from importlib.util import find_spec
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from compare_ablation import load_episodes, tables
-from eval_1206 import ABLATION_SEEDS, ablation_protocol
-from src.tabx_maicc.ablation import check_baseline_metadata
+from compare_ablation import RTG_PAIRS, load_episodes, load_runs, main as compare, tables
+from eval_1206 import ABLATION_SEEDS, ablation_protocol, report, rtg_ablation_protocol
+from src.tabx_maicc.ablation import (
+    EVAL_VARIANTS, RTG_EVAL_TASKS, RTG_TRAIN_VERSION, check_baseline_metadata, get_rtg_targets, rtg_metadata,
+)
+from src.tabx_maicc.data import digest
 from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout, load_protocol, summarize, tabx_source
 
 
@@ -96,6 +102,15 @@ class TABXEvaluationProtocolTest(unittest.TestCase):
             path.write_text(json.dumps(full))
             plan = ablation_protocol(root)
             self.assertEqual(plan, {**full, "tasks": selected})
+            dynamic = rtg_ablation_protocol(root)
+            self.assertEqual(dynamic, {**full, "tasks": [*selected[:2], *selected[3:]]})
+            self.assertEqual(tuple(case["task"] for case in dynamic["tasks"]), RTG_EVAL_TASKS)
+            path.write_text(json.dumps({**full, "tasks": selected[::-1]}))
+            with self.assertRaisesRegex(ValueError, "task order"):
+                rtg_ablation_protocol(root)
+            path.write_text(json.dumps({**full, "tasks": [*selected[:2], *selected[3:]]}))
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                rtg_ablation_protocol(root)
             full["tasks"][-1] = {"task": "23", "seeds": ABLATION_SEEDS}
             path.write_text(json.dumps(full))
             with self.assertRaisesRegex(ValueError, "exactly once"):
@@ -104,6 +119,20 @@ class TABXEvaluationProtocolTest(unittest.TestCase):
             path.write_text(json.dumps(full))
             with self.assertRaisesRegex(ValueError, "seeds 101–120 in order"):
                 ablation_protocol(root)
+
+    def test_rtg_map_requires_known_tasks_and_training_version(self):
+        expected = {"23": 1.617, "130": 1.864, "208": 2.0, "657": 1.258, "4303": 1.71, "5110": 1.436}
+        plan = {"tasks": [{"task": int(task)} for task in expected]}
+        for variant in ("C-RTG", "E-RTG"):
+            targets = get_rtg_targets(variant, plan, RTG_TRAIN_VERSION)
+            self.assertEqual(targets, expected)
+            self.assertEqual(rtg_metadata(variant, targets, 2.)["rtg_targets_version"], digest(expected))
+            with self.assertRaisesRegex(ValueError, "training dataset"):
+                get_rtg_targets(variant, plan, "other")
+            with self.assertRaisesRegex(ValueError, "Missing High-win P75 RTG for task 42"):
+                get_rtg_targets(variant, {"tasks": [{"task": "42"}]}, RTG_TRAIN_VERSION)
+        for variant in "ABCDE":
+            self.assertIsNone(get_rtg_targets(variant, plan, "other"))
 
     def test_ablation_pairing_and_action_traces(self):
         plan = {"tasks": [{"task": "23", "seeds": ABLATION_SEEDS}]}
@@ -142,6 +171,127 @@ class TABXEvaluationProtocolTest(unittest.TestCase):
             check_baseline_metadata(baseline, dict(candidate, index_version="other"))
         with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
             check_baseline_metadata(dict(baseline, checkpoint_sha256="other"), candidate)
+
+
+class TABXRTGComparisonTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.baseline = self.root / "A"
+        self.baseline.mkdir()
+        base = dict(mode="evaluation", checkpoint="dt.pt", optimizer_step=126563, config={"max_return": 2.0},
+                    schema=[10, 378, 8], train_version=RTG_TRAIN_VERSION, action_labels="behavior",
+                    index_version="index", enemy_policy="medium", task_bank_sha256="bank", tabx_revision=REVISION)
+        original = dict(tabx_revision=REVISION, physics="default", tasks=[
+            dict(task=task, seeds=ABLATION_SEEDS) for task in ("23", "130", "208", "657", "4303", "5110")])
+        (self.baseline / "run.json").write_text(json.dumps(base))
+        (self.baseline / "eval_protocol.json").write_text(json.dumps(original))
+        self.plan = rtg_ablation_protocol(self.baseline)
+        self.runs = []
+        for variant in ("C", "E", "C-RTG", "E-RTG"):
+            run = self.root / variant
+            run.mkdir()
+            self.runs.append(run)
+            dynamic = variant.endswith("-RTG")
+            plan = self.plan if dynamic else original
+            settings = asdict(EVAL_VARIANTS[variant])
+            meta = dict(base, eval_variant=variant, **settings, checkpoint_sha256="weights")
+            if dynamic:
+                targets = get_rtg_targets(variant, plan, RTG_TRAIN_VERSION)
+                meta.update(rtg_metadata(variant, targets, 2.0))
+            (run / "run.json").write_text(json.dumps(meta))
+            (run / "eval_protocol.json").write_text(json.dumps(plan))
+            rows = []
+            for case in plan["tasks"]:
+                task = case["task"]
+                for number, seed in enumerate(case["seeds"], 1):
+                    win = number in ((2, 3) if dynamic else (1,))
+                    row = dict(task=task, seed=seed, task_episode=number, eval_variant=variant, **settings,
+                               checkpoint="dt.pt", optimizer_step=126563, enemy_policy="medium", index_version="index",
+                               sampling_probability=0., online_memory_size=0, online_hits=0, online_inserted=False,
+                               offline_hits=0, retrieved_count=0, online_hit_ratio=None,
+                               action_trace_sha256=f"{seed}-{win}", win=win, timeout=number == 2,
+                               episode_length=10, **{"return": float(win)})
+                    if dynamic:
+                        row.update(initial_rtg=targets[task], rtg_mode="high_win_p75", rtg_reference_variant=variant[0])
+                    rows.append(row)
+            (run / "episodes.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            if dynamic:
+                summary = dict(eval_variant=variant, episodes=len(rows), wins=sum(r["win"] for r in rows),
+                               rtg=meta["rtg"], rtg_targets_version=meta["rtg_targets_version"])
+                (run / "eval_summary.json").write_text(json.dumps(summary))
+
+    def test_rtg_comparison_pairs_and_exports_only_matched_tasks(self):
+        plan, runs = load_runs(self.baseline, self.runs, rtg=True)
+        self.assertEqual(plan, self.plan)
+        self.assertEqual(set(runs), {"C", "E", "C-RTG", "E-RTG"})
+        for rows in runs.values():
+            self.assertEqual(len(rows), 100)
+            self.assertNotIn(("208", 101), rows)
+        self.assertEqual(runs["C"]["657", 101]["initial_rtg"], 2.0)
+        self.assertEqual(runs["C-RTG"]["657", 101]["initial_rtg"], 1.258)
+        overall, _, by_episode, paired = tables(plan, runs, RTG_PAIRS)
+        self.assertEqual(len(by_episode), 80)
+        self.assertEqual([(r["reference"], r["variant"]) for r in paired],
+                         [("C", "C-RTG"), ("E", "E-RTG"), ("E", "C"), ("E-RTG", "C-RTG")])
+        dynamic = next(row for row in overall if row["variant"] == "C-RTG")
+        self.assertEqual((dynamic["timeout_wins"], dynamic["early_wins"]), (5, 5))
+        self.assertEqual((paired[0]["wins_gained"], paired[0]["wins_lost"]), (10, 5))
+        self.assertEqual((paired[0]["trace_matches"], paired[0]["trace_match_rate"]), (85, .85))
+
+        output = self.root / "comparison"
+        argv = ["compare", "--rtg", "--baseline", str(self.baseline), "--runs", *map(str, self.runs),
+                "--output", str(output)]
+        with patch("sys.argv", argv), patch("compare_ablation.plots"):
+            compare()
+        for name, count in (("overall", 4), ("by_task", 5), ("by_episode", 80), ("paired_comparison", 4),
+                            ("paired_episodes", 400), ("without_657", 4)):
+            with (output / f"{name}.csv").open(encoding="utf-8-sig") as stream:
+                data = list(csv.DictReader(stream))
+            self.assertEqual(len(data), count)
+            if name == "by_task":
+                self.assertEqual(list(data[0]), ["task", *runs])
+            if name == "without_657":
+                self.assertEqual({r["episodes"] for r in data}, {"80"})
+
+    def test_rtg_comparison_rejects_incomplete_or_mismatched_runs(self):
+        with self.assertRaisesRegex(ValueError, "requires C, E, C-RTG and E-RTG"):
+            load_runs(self.baseline, self.runs[:-1], rtg=True)
+        path = self.root / "C-RTG" / "run.json"
+        meta = json.loads(path.read_text())
+        for field, value in (("rtg", dict(meta["rtg"], targets={"657": 2.})),
+                             ("rtg_targets_version", "other"), ("checkpoint_sha256", "other")):
+            path.write_text(json.dumps({**meta, field: value}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                load_runs(self.baseline, self.runs, rtg=True)
+        path.write_text(json.dumps(meta))
+        path = self.root / "C" / "episodes.jsonl"
+        rows = path.read_text().splitlines()
+        # Missing or duplicate records for 208 must fail even though it is excluded from scoring.
+        for replacement in ([], [rows[40]]):
+            path.write_text("\n".join(rows[:41] + replacement + rows[42:]))
+            with self.assertRaisesRegex(ValueError, "task/seed/task_episode"):
+                load_runs(self.baseline, self.runs, rtg=True)
+
+    def test_report_and_comparison_check_each_rtg_episode(self):
+        run = self.root / "E-RTG"
+        report(run, self.plan, "E-RTG")
+        with (run / "metrics.csv").open(encoding="utf-8-sig") as stream:
+            self.assertEqual([r["initial_rtg"] for r in csv.DictReader(stream)],
+                             ["", "1.617", "1.864", "1.258", "1.71", "1.436"])
+        path = run / "episodes.jsonl"
+        rows = path.read_text().splitlines()
+        for field, value in (("initial_rtg", None), ("initial_rtg", 2.), ("rtg_mode", "fixed_max_return"),
+                             ("rtg_reference_variant", "C"), ("eval_variant", "E")):
+            changed = {**json.loads(rows[0]), field: value}
+            if value is None:
+                del changed[field]
+            path.write_text("\n".join([json.dumps(changed), *rows[1:]]))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                load_runs(self.baseline, self.runs, rtg=True)
+            with self.assertRaisesRegex(ValueError, field):
+                report(run, self.plan, "E-RTG")
 
 
 if __name__ == "__main__":

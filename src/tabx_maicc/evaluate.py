@@ -12,7 +12,7 @@ import torch as th
 
 from src.components.epsilon_schedules import DecayThenFlatSchedule
 
-from .ablation import EVAL_VARIANTS
+from .ablation import EVAL_VARIANTS, FIXED_RTG_MODE, RTG_MODE, RTG_VARIANTS
 from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
 from .memory import Query, decision_batch
 from .metrics import Latency, Metrics, append_json
@@ -181,9 +181,19 @@ def soft_policy_actions(logits, legal, epsilon, draws):
 
 
 @th.inference_mode()
-def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory, variant="A"):
+def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory, variant="A", *,
+             rtg_targets=None):
     settings = EVAL_VARIANTS[variant]
-    variant_metadata = dict(eval_variant=variant, **asdict(settings))
+    dynamic_rtg = variant in RTG_VARIANTS
+    if dynamic_rtg != (rtg_targets is not None):
+        raise ValueError("RTG targets and evaluation variant are inconsistent")
+    if dynamic_rtg:
+        for case in protocol["tasks"]:
+            if rtg_targets.get(str(case["task"])) is None:
+                raise ValueError(f"Missing initial RTG for task {case['task']}")
+    variant_metadata = dict(eval_variant=variant, **asdict(settings),
+                            rtg_mode=RTG_MODE if dynamic_rtg else FIXED_RTG_MODE,
+                            rtg_reference_variant=RTG_VARIANTS.get(variant, variant))
     model.eval()
     latency, retrieval = Latency(device), Metrics()
     rows = []
@@ -192,6 +202,8 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
     for case in protocol["tasks"]:
         memory.online.clear()
         task, seeds = case["task"], case["seeds"]
+        query_initial_rtg = rtg_targets[str(task)] if dynamic_rtg else None
+        effective_rtg = query_initial_rtg if dynamic_rtg else config["max_return"]
         online_limit = len(seeds) if settings.online_memory else 0
         for number, seed in enumerate(seeds, 1):
             rng = np.random.default_rng(np.random.SeedSequence([seed, 0]))
@@ -228,8 +240,9 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                     else:
                         contexts = [[] for _ in queries]
                     with latency.measure("dt_inference", cuda=True):
-                        inputs, tokens, valid = decision_batch(queries, contexts, config, device, evaluation=True,
-                                                               no_context=not settings.offline_memory)
+                        inputs, tokens, valid = decision_batch(
+                            queries, contexts, config, device, evaluation=True,
+                            no_context=not settings.offline_memory, query_initial_rtg=query_initial_rtg)
                         logits = model("dt", *inputs)
                         actions = soft_policy_actions(logits, available[agents], epsilon, draws[:, agents])
                     retrieval.add(prefix + "/dt_input_tokens", tokens * len(agents))
@@ -258,7 +271,7 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                                     np.asarray(terminal), np.asarray(alive_history))
                     memory.insert(model, ep)
             row = dict(**variant_metadata, checkpoint=str(checkpoint), optimizer_step=step, task=task, seed=seed,
-                       enemy_policy=env.enemy_policy, task_episode=number,
+                       enemy_policy=env.enemy_policy, task_episode=number, initial_rtg=float(effective_rtg),
                        online_memory_size=online_size, online_inserted=online_inserted,
                        online_hits=int(online_hits), offline_hits=int(retrieved - online_hits),
                        retrieved_count=int(retrieved),

@@ -11,7 +11,9 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from src.tabx_maicc.ablation import EVAL_VARIANTS
+from src.tabx_maicc.ablation import (
+    EVAL_VARIANTS, RTG_EVAL_TASKS, RTG_VARIANTS, check_episode_rtg, get_rtg_targets, rtg_metadata,
+)
 
 
 BASE = Path("/mnt/cfs/shaopt/data/MARL/yxq/MAICC/1206-32tasks/maicc_runs/medium-RWU3gPLQ")
@@ -84,26 +86,59 @@ def ablation_protocol(baseline):
     return {"tabx_revision": full["tabx_revision"], "physics": full["physics"], "tasks": selected}
 
 
-def report(out, plan):
+def rtg_ablation_protocol(baseline):
+    plan = ablation_protocol(baseline)
+    selected = [case for case in plan["tasks"] if case["task"] in RTG_EVAL_TASKS]
+    if tuple(case["task"] for case in selected) != RTG_EVAL_TASKS:
+        raise ValueError("Unexpected dynamic RTG task order")
+    return {**plan, "tasks": selected}
+
+
+def print_ablation_plan(variant, plan, baseline):
+    settings = EVAL_VARIANTS[variant]
+    targets = get_rtg_targets(variant, plan, baseline["train_version"])
+    maximum = baseline["config"]["max_return"]
+    rtg = rtg_metadata(variant, targets, maximum)["rtg"]
+    print(f"Evaluation variant: {variant}\nReference variant: {rtg['reference_variant']}\n"
+          f"RTG mode: {rtg['mode']}\nCheckpoint step: {baseline['optimizer_step']}\n"
+          f"Offline memory: {settings.offline_memory}\nOnline memory: {settings.online_memory}\n"
+          f"Action mode: {settings.action_mode}")
+    for case in plan["tasks"]:
+        task = case["task"]
+        initial = targets[task] if targets is not None else maximum
+        print(f"Task {task:<5} RTG={initial:.3f}    episodes={len(case['seeds'])}")
+
+
+def report(out, plan, variant="A"):
     summary_path, = out.rglob("eval_summary.json")
     summary = read(summary_path)
+    run = read(summary_path.parent / "run.json")
+    maximum = run["config"]["max_return"]
+    targets = get_rtg_targets(variant, plan, run["train_version"])
+    expected_meta = dict(eval_variant=variant, **rtg_metadata(variant, targets, maximum))
+    if any(meta.get(k) != v for meta in (run, summary) for k, v in expected_meta.items()):
+        raise SystemExit("评估编号或 RTG 元数据和计划不一致。")
     with (summary_path.parent / "episodes.jsonl").open(encoding="utf-8") as stream:
         episodes = [json.loads(line) for line in stream if line.strip()]
-    expected = [(t["task"], seed) for t in plan["tasks"] for seed in t["seeds"]]
-    if [(str(e["task"]), e["seed"]) for e in episodes] != expected:
+    expected = [(t["task"], seed, i) for t in plan["tasks"] for i, seed in enumerate(t["seeds"], 1)]
+    if [(str(e["task"]), e["seed"], e["task_episode"]) for e in episodes] != expected:
         raise SystemExit("对局记录和评估协议不一致，请检查输出。")
+    for row in episodes:
+        check_episode_rtg(row, variant, expected_meta["rtg"])
     if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
         raise SystemExit("对局记录和胜率汇总不一致。")
     with (out / "metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["task", "episodes", "wins", "win_rate", "mean_return", "mean_length", "timeout_rate"])
+        writer.writerow(["task", "episodes", "wins", "win_rate", "mean_return", "mean_length",
+                         "timeout_rate", "initial_rtg"])
         for task in ["ALL"] + [t["task"] for t in plan["tasks"]]:
             rows = [e for e in episodes if task == "ALL" or str(e["task"]) == task]
             wins = sum(e["win"] for e in rows)
             ret = mean(e["return"] for e in rows)
             length = mean(e["episode_length"] for e in rows)
             timeout = mean(e["timeout"] for e in rows)
-            writer.writerow([task, len(rows), wins, wins / len(rows), ret, length, timeout])
+            initial = "" if task == "ALL" else rows[0]["initial_rtg"]
+            writer.writerow([task, len(rows), wins, wins / len(rows), ret, length, timeout, initial])
             if task == "ALL":
                 print(f"胜率 {wins}/{len(rows)} = {wins/len(rows):.2%}，平均回报 {ret:.4f}，"
                       f"平均长度 {length:.1f}，超时率 {timeout:.2%}")
@@ -138,7 +173,9 @@ def main():
             baseline = read(baseline_meta_path)
             if baseline["mode"] != "evaluation" or baseline.get("eval_variant", "A") != "A":
                 raise ValueError("--baseline must be an A evaluation")
-            plan = ablation_protocol(args.baseline)
+            plan = (rtg_ablation_protocol(args.baseline) if args.variant in RTG_VARIANTS
+                    else ablation_protocol(args.baseline))
+            print_ablation_plan(args.variant, plan, baseline)
             checkpoint, _, train_meta = training_run(args.base, Path(baseline["checkpoint"]))
             records = baseline["arguments"]["train_records"]
             index = baseline["arguments"].get("index_root") or train_meta["index_root"]
@@ -177,10 +214,10 @@ def main():
     if baseline_meta_path is not None:
         cmd.extend(["--eval-variant", args.variant, "--eval-baseline-run", str(baseline_meta_path)])
     print("评估目录", out)
-    print("计划对局", sum(len(t["seeds"]) for t in plan["tasks"]))
+    print("Total episodes:", sum(len(t["seeds"]) for t in plan["tasks"]))
     print(shlex.join(cmd), flush=True)
     subprocess.run(cmd, check=True)
-    report(out, plan)
+    report(out, plan, args.variant or "A")
 
 
 if __name__ == "__main__":
