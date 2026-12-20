@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, validate_reward_identity
+from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec, validate_reward_identity
 
 
 H5_SCHEMA = (10, 378, 8)
@@ -131,6 +131,60 @@ def check_reward_metadata(shard, metadata):
     return identity["mode"]
 
 
+def validate_positive_reward_values(*, path, rewards, terminated, offsets, seeds, wins, returns):
+    """Check issued rewards and collector labels before any episode enters Records."""
+    spec = resolve_spec(POSITIVE_ALIVE)
+    dense_max = spec["dense_reward_max"]
+    max_return = spec["max_return"]
+    scale = 1 << spec["quantization_bits"]
+    rewards = np.asarray(rewards, dtype=np.float64)
+    terminated = np.asarray(terminated)
+    returns = np.asarray(returns, dtype=np.float64)
+
+    for i, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+        prefix = f"{path} episode={i} seed={seeds[i]}"
+        values = rewards[start:stop]
+        done = terminated[start:stop]
+        if not len(values):
+            raise ValueError(f"{prefix}: empty episode")
+        if not np.isfinite(values).all():
+            raise ValueError(f"{prefix}: non-finite reward")
+        if not np.isfinite(returns[i]):
+            raise ValueError(f"{prefix}: non-finite episode return")
+        if wins[i] not in (0, 1):
+            raise ValueError(f"{prefix}: invalid episodes/is_win")
+        if (values < 0).any():
+            t = np.flatnonzero(values < 0)[0]
+            raise ValueError(f"{prefix}: negative reward step={t}, value={values[t]}")
+        # Raw HDF5 marks the last transition even on timeout. MAICC handles
+        # timeout bootstrapping separately when it loads the trajectory.
+        if ((done != 0) & (done != 1)).any():
+            raise ValueError(f"{prefix}: invalid terminated flags")
+        if done[:-1].any() or done[-1] != 1:
+            raise ValueError(f"{prefix}: invalid terminal transition")
+
+        ticks = values * scale
+        if not np.array_equal(ticks, np.rint(ticks)):
+            raise ValueError(f"{prefix}: invalid reward quantization")
+        # Binary ticks sum exactly over the permitted return range.
+        cumulative = np.cumsum(values, dtype=np.float64)
+        total = cumulative[-1]
+        won = bool(wins[i])
+        completion = cumulative > max_return - 0.1
+        if completion[:-1].any():
+            raise ValueError(f"{prefix}: premature Completion")
+        if (cumulative[:-1] > dense_max).any():
+            raise ValueError(f"{prefix}: nonterminal dense reward exceeds {dense_max}")
+        if total != returns[i]:
+            raise ValueError(f"{prefix}: episode return mismatch, sum={total}, stored={returns[i]}")
+        if won and total != max_return:
+            raise ValueError(f"{prefix}: winning return must be {max_return}, actual={total}")
+        if not won and not 0 <= total <= dense_max:
+            raise ValueError(f"{prefix}: losing return outside [0, {dense_max}], actual={total}")
+        if bool(completion[-1]) != won:
+            raise ValueError(f"{prefix}: Completion disagrees with episodes/is_win")
+
+
 def scan_h5_shard(shard, limit):
     """Yield episode offsets and active ally masks. Only legacy records may be capped."""
     import h5py
@@ -184,8 +238,8 @@ def scan_h5_shard(shard, limit):
         n_frames, n_steps = int(frames[-1]), int(steps[-1])
         dataset("frames/obs", (n_frames, allies, obs_size), "float32")
         dataset("transitions/actions", (n_steps, allies, 1), "int64")
-        dataset("transitions/reward", (n_steps, 1), "float32")
-        dataset("transitions/terminated", (n_steps, 1), "uint8")
+        reward_ds = dataset("transitions/reward", (n_steps, 1), "float32")
+        terminated_ds = dataset("transitions/terminated", (n_steps, 1), "uint8")
         if "frames/avail_actions" in data:
             dataset("frames/avail_actions", (n_frames, allies, actions), "uint8")
         if "frames/state" in data:
@@ -199,6 +253,13 @@ def scan_h5_shard(shard, limit):
         present = dataset("frames/present", (n_frames, allies), "uint8")[:]
         if (alive > 1).any() or (present > 1).any():
             raise ValueError(f"Expected binary HDF5 alive and present masks in {path}")
+        if reward_mode == POSITIVE_ALIVE:
+            win_ds = dataset("episodes/is_win", (n,), "uint8")
+            return_ds = dataset("episodes/return", (n,), "float64")
+            validate_positive_reward_values(
+                path=path, rewards=reward_ds[:, 0], terminated=terminated_ds[:, 0],
+                offsets=steps, seeds=seeds, wins=win_ds[:], returns=return_ds[:],
+            )
         active = (alive & present).astype(bool)
         for frame, step, length, reason, seed in zip(frames, steps, lengths, reasons, seeds):
             span = H5Episode(int(frame), int(step), int(length), int(reason), int(seed))

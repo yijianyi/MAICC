@@ -20,7 +20,7 @@ import eval_1206
 from src.tabx_maicc import __main__ as entry
 from src.tabx_maicc.data import Records, trajectory_features
 from src.tabx_maicc.evaluate import MAICC_ROOT, TABXRollout
-from src.tabx_maicc.h5_records import file_digest
+from src.tabx_maicc.h5_records import discover_h5_shards, file_digest, verify_h5_shard
 from src.tabx_maicc.memory import Memory
 from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, reward_identity
 
@@ -46,10 +46,25 @@ def tag(path, bank_hash, *, manifest_only=False, identity=None):
         with h5py.File(path, "r+") as data:
             data.attrs["metadata"] = json.dumps(meta)
             offsets = data["episodes/step_offsets"][:]
+            wins = np.zeros(len(offsets) - 1, dtype=np.uint8)
+            returns = np.zeros(len(wins), dtype=np.float64)
             for i, (a, b) in enumerate(zip(offsets, offsets[1:])):
-                data["transitions/reward"][a:b, 0] = 0
-                data["transitions/reward"][a, 0] = 0.25
-                data["transitions/reward"][b - 1, 0] = 0.5 if i % 2 else 1.75
+                won = i % 2 == 0
+                values = np.zeros(b - a, dtype=np.float32)
+                if len(values) == 1:
+                    values[0] = 2.0 if won else 0.75
+                else:
+                    values[0] = 0.25
+                    values[-1] = 1.75 if won else 0.5
+                data["transitions/reward"][a:b, 0] = values
+                wins[i] = won
+                returns[i] = values.sum(dtype=np.float64)
+            for name, values in (("is_win", wins), ("return", returns)):
+                key = f"episodes/{name}"
+                if key in data:
+                    data[key][:] = values
+                else:
+                    data.create_dataset(key, data=values)
         refresh_manifest(path)
 
 
@@ -178,6 +193,97 @@ class RewardIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "truncated"):
                 entry.evaluate_checkpoint(self.args, torch.device("cpu"))
             model.assert_not_called()
+
+    def test_reject_legacy_reward_with_positive_metadata(self):
+        tag(self.train, self.bank_hash)
+        with h5py.File(self.train, "r+") as data:
+            data["transitions/reward"][0, 0] = -0.25
+            data["episodes/return"][0] = data["transitions/reward"][:2, 0].sum(dtype=np.float64)
+        refresh_manifest(self.train)
+        shard, = discover_h5_shards(self.train.parent)
+        verified = {shard.path: verify_h5_shard(shard)}
+        for cache in (None, verified):
+            with self.assertRaisesRegex(ValueError, "episode=0 seed=1.*negative reward step=0"):
+                Records(self.args.train_records, 512, "behavior", verified_h5=cache)
+
+    def test_reject_invalid_reward_sequences(self):
+        cases = (
+            (0, [np.nan, 1.75], "non-finite reward"),
+            (1, [0.25, np.inf], "non-finite reward"),
+            (0, [0.25, 1.5], "winning return must be 2.0"),
+            (1, [0.25, 1.0], "losing return outside"),
+            (0, [2.0, 0.0], "premature Completion"),
+            (0, [1.25, 0.75], "nonterminal dense reward exceeds"),
+            (1, [0.1, 0.5], "invalid reward quantization"),
+        )
+        for i, values, message in cases:
+            with self.subTest(episode=i, values=values):
+                tag(self.train, self.bank_hash)
+                with h5py.File(self.train, "r+") as data:
+                    a, b = data["episodes/step_offsets"][i:i + 2]
+                    data["transitions/reward"][a:b, 0] = values
+                    data["episodes/return"][i] = data["transitions/reward"][a:b, 0].sum(dtype=np.float64)
+                refresh_manifest(self.train)
+                with self.assertRaisesRegex(ValueError, f"episode={i} seed={i + 1}.*{message}"):
+                    Records(self.args.train_records, 512, "behavior")
+
+    def test_reject_invalid_labels_and_returns(self):
+        cases = (
+            ("episodes/return", 1, 0.75 + 2**-20, "episode return mismatch"),
+            ("episodes/return", 0, np.nan, "non-finite episode return"),
+            ("episodes/is_win", 0, 2, "invalid episodes/is_win"),
+            ("transitions/terminated", (0, 0), 2, "invalid terminated flags"),
+            ("transitions/terminated", (0, 0), 1, "invalid terminal transition"),
+            ("transitions/terminated", (1, 0), 0, "invalid terminal transition"),
+        )
+        tag(self.train, self.bank_hash)
+        for field, index, value, message in cases:
+            with self.subTest(field=field, index=index, value=value):
+                with h5py.File(self.train, "r+") as data:
+                    original = data[field][index]
+                    data[field][index] = value
+                refresh_manifest(self.train)
+                with self.assertRaisesRegex(ValueError, message):
+                    Records(self.args.train_records, 512, "behavior")
+                with h5py.File(self.train, "r+") as data:
+                    data[field][index] = original
+
+    def test_require_win_and_return_datasets(self):
+        for name in ("is_win", "return"):
+            field = f"episodes/{name}"
+            for variant in ("missing", "wrong_dtype", "wrong_shape"):
+                with self.subTest(field=field, variant=variant):
+                    path = collection(self.root / f"{name}-{variant}", [(1, 2, 1)])
+                    tag(path, self.bank_hash)
+                    with h5py.File(path, "r+") as data:
+                        dtype = data[field].dtype
+                        del data[field]
+                        if variant == "wrong_dtype":
+                            data.create_dataset(field, (1,), dtype="int64")
+                        if variant == "wrong_shape":
+                            data.create_dataset(field, (1, 1), dtype=dtype)
+                    refresh_manifest(path)
+                    with self.assertRaisesRegex(ValueError, f"Invalid HDF5 dataset {field}"):
+                        Records([path.parent], 512, "behavior")
+
+    def test_single_step_win_and_zero_loss(self):
+        single = collection(self.root / "single", [(31, 1, 1), (32, 1, 1)])
+        tag(single, self.bank_hash)
+        with h5py.File(single, "r+") as data:
+            data["transitions/reward"][1, 0] = 0
+            data["episodes/return"][1] = 0
+        refresh_manifest(single)
+        records = Records([single.parent], 1, "behavior")
+        self.assertEqual(records.load(0).rewards.tolist(), [2.0])
+        self.assertEqual(records.load(1).rewards.tolist(), [0.0])
+
+    def test_timeout_win_completes_without_natural_termination(self):
+        tag(self.val, self.bank_hash)
+        episode = Records(self.args.validation_records, 2, "behavior").load(0)
+        rtg, post = trajectory_features(torch.from_numpy(episode.rewards), torch.from_numpy(episode.terminated), 2)
+        self.assertEqual(rtg[0].item(), 2)
+        self.assertFalse(episode.terminated[-1])
+        self.assertEqual(post[:, 2].tolist(), [0, 1])
 
     def test_ddp_reports_peer_failure(self):
         def gather(outputs, error):
