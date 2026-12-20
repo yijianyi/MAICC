@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import torch as th
 
+from src.tabx_reward.spec import LEGACY, reward_identity, validate_reward_identity
+
 from .h5_records import (
     H5_SCHEMA, H5_TIMEOUT, H5Episode, discover_h5_inputs, read_h5_observations, scan_h5_shard,
     verify_h5_shard,
@@ -82,6 +84,13 @@ class Records:
         if shards and self.teacher:
             raise ValueError("HDF5 input in this loader has no reference action labels. Use --action-labels behavior.")
         paths = {p.parent.resolve() for root in inputs for p in root.rglob("obs_flat.npy")}
+        self.reward_identity = reward_identity(LEGACY) if paths else None
+        self.bank_hashes = set()
+        if paths:
+            for shard in shards.values():
+                if "reward_relabel" in shard.metadata:
+                    validate_reward_identity(shard.metadata["reward_relabel"], LEGACY,
+                                             source=f"NPY mixed with {shard.path}")
         for path in sorted(paths):
             self._read_record(path, episode_limit)
         verified_h5 = verified_h5 or {}
@@ -155,6 +164,13 @@ class Records:
         for span, alive in scan_h5_shard(shard, limit):
             self._register_episode(f"{collection}/seed-{span.seed}", task, shard.path, span.step_start, alive,
                                    capped=len(alive) < span.source_length, h5=span)
+        identity = shard.metadata.get("reward_relabel") or reward_identity(LEGACY)
+        if self.reward_identity is not None and identity != self.reward_identity:
+            validate_reward_identity(identity, self.reward_identity["mode"],
+                                     source=f"Mixed TABX rewards at {shard.path}")
+        self.reward_identity = identity
+        if identity["mode"] != LEGACY:
+            self.bank_hashes.add(shard.metadata.get("bank_hash"))
 
     def _read_record(self, path, limit):
         meta = json.loads((path / "meta.json").read_text())

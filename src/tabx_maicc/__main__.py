@@ -1,12 +1,13 @@
 """Train or evaluate TABX MAICC: python -m src.tabx_maicc --help."""
 
 import argparse
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -15,12 +16,17 @@ import torch as th
 import torch.distributed as dist
 import yaml
 
+from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec, reward_identity, validate_reward_identity
 from src.utils.logging import Logger, get_logger
 from .data import Records, digest, fit_observation_scale
 from .evaluate import TABXRollout, load_protocol, rollouts
 from .h5_records import discover_h5_inputs, file_digest, verify_h5_shard
 from .memory import Memory, retrieval_preflight
 from .metrics import append_json
+
+# Transformers otherwise imports jax.numpy via its optional image/Flax backend.
+# TABX evaluation loads JAX and Flax directly, independently of Transformers.
+os.environ.setdefault("USE_FLAX", "0")
 from .model import TABXAgent
 from .train import run_training
 
@@ -97,10 +103,58 @@ def load_checkpoint(path):
     return th.load(path, map_location="cpu", weights_only=True)
 
 
+def checkpoint_reward(checkpoint, source="checkpoint"):
+    mode = checkpoint["config"].get("tabx_reward_mode", LEGACY)
+    if "tabx_reward" not in checkpoint and mode == LEGACY:
+        return reward_identity(LEGACY)
+    identity = validate_reward_identity(checkpoint.get("tabx_reward"), mode, source=source)
+    if mode == POSITIVE_ALIVE and (checkpoint.get("action_labels") != "behavior"
+                                   or checkpoint.get("reward", {}).get("mode") != "shared_team_0"):
+        raise ValueError(f"{source}: {mode} requires shared_team_0 behavior data")
+    return identity
+
+
 def check_model(checkpoint, schema, config):
+    validate_reward_identity(checkpoint_reward(checkpoint), config.get("tabx_reward_mode", LEGACY),
+                             source="checkpoint vs current configuration")
     keys = ("n_embd", "n_head", "n_layer", "hidden_dim", "episode_limit", "min_return", "max_return")
     if tuple(checkpoint["schema"]) != schema or any(checkpoint["config"][key] != config[key] for key in keys):
         raise ValueError("Checkpoint and current data/model/reward schema do not match")
+
+
+def check_reward_data(config, labels, train, validation=None):
+    mode = config.get("tabx_reward_mode", LEGACY)
+    spec = resolve_spec(mode)
+    for name, records in (("train", train), ("validation", validation)):
+        if records is None:
+            continue
+        validate_reward_identity(records.reward_identity, mode, source=f"{name} records")
+        if mode == POSITIVE_ALIVE:
+            if labels != "behavior" or any(r.get("format") != "tabx-hdf5-2" for r in records.records.values()):
+                raise ValueError(f"{mode} requires behavior labels and HDF5 v2 records")
+            if any(config[key] != spec[key] for key in ("min_return", "max_return")):
+                raise ValueError(f"{mode} requires min_return=0 and max_return=2")
+            if len(records.bank_hashes) != 1 or None in records.bank_hashes or records.bank_hashes != train.bank_hashes:
+                raise ValueError(f"{name} records require a single matching bank_hash")
+    return mode
+
+
+def reward_audit(mode):
+    root = DEFAULT_CONFIG.parents[3]
+
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True).stdout.strip()
+        except FileNotFoundError:
+            return ""
+
+    pin = git("ls-tree", "HEAD", "--", "TABX").split()
+    return {
+        "maicc_commit": git("rev-parse", "HEAD") or None,
+        "tabx_revision": pin[2] if len(pin) == 4 else None,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "spec": resolve_spec(mode),
+    }
 
 
 def write_json(path, value):
@@ -139,7 +193,7 @@ def main():
             dist.destroy_process_group()
 
 
-def training_records(args, limit, labels, rank, world):
+def training_records(args, limit, labels, rank, world, *, config=None):
     verified_h5 = None
     if world > 1:
         preflight = [(None, None)]
@@ -147,7 +201,7 @@ def training_records(args, limit, labels, rank, world):
             try:
                 shards = discover_h5_inputs([*args.train_records, *args.validation_records])
                 preflight[0] = ({path: verify_h5_shard(shards[path]) for path in sorted(shards)}, None)
-            except (OSError, ValueError) as exc:
+            except Exception as exc:
                 preflight[0] = (None, str(exc))
         dist.broadcast_object_list(preflight)
         verified_h5, failure = preflight[0]
@@ -158,7 +212,17 @@ def training_records(args, limit, labels, rank, world):
     try:
         train = Records(args.train_records, limit, labels, verified_h5=verified_h5)
         validation = Records(args.validation_records, limit, labels, schema=train.schema, verified_h5=verified_h5)
-    except (OSError, ValueError) as exc:
+        validate_reward_identity(validation.reward_identity, train.reward_identity["mode"],
+                                 source="train vs validation")
+        if config is not None:
+            check_reward_data(config, labels, train, validation)
+        overlap = set(train.records) & set(validation.records)
+        if overlap:
+            raise ValueError(f"Train and validation splits share original TABX records: {sorted(overlap)[:5]}")
+        overlap = train.episode_keys & validation.episode_keys
+        if overlap:
+            raise ValueError(f"Train and validation splits share original TABX episodes: {sorted(overlap)[:5]}")
+    except Exception as exc:
         if world == 1:
             raise
         failure = str(exc)
@@ -219,18 +283,22 @@ def train_offline(args, device, rank, world):
     np.random.seed(seed)
     th.manual_seed(seed)
     random.seed(seed)
-    train, validation = training_records(args, config["episode_limit"], labels, rank, world)
-    overlap = set(train.records) & set(validation.records)
-    if overlap:
-        raise ValueError(f"Train and validation splits share original TABX records: {sorted(overlap)[:5]}")
-    overlap = train.episode_keys & validation.episode_keys
-    if overlap:
-        raise ValueError(f"Train and validation splits share original TABX episodes: {sorted(overlap)[:5]}")
+    train, validation = training_records(args, config["episode_limit"], labels, rank, world, config=config)
+    mode = train.reward_identity["mode"]
+    encoder_state = None
+    if args.encoder_checkpoint:
+        encoder_state = load_checkpoint(args.encoder_checkpoint)
+        check_model(encoder_state, train.schema, config)
+        if (encoder_state.get("semantics_version") != 2 or encoder_state["stage"] != "em"
+                or encoder_state["encoder_data_version"] != train.encoder_version):
+            raise ValueError("Train a corrected encoder with the same behavior data")
     if resume is None:
         scaling = [fit_observation_scale(train) if rank == 0 and config["normalize_observations"] else None]
         if world > 1:
             dist.broadcast_object_list(scaling)
         config["observation_scaling"] = scaling[0]
+        if encoder_state is not None and encoder_state["config"]["observation_scaling"] != scaling[0]:
+            raise ValueError("Encoder observation scales do not match the training records")
     else:
         check_model(resume, train.schema, config)
         if resume["train_version"] != train.version or resume["validation_version"] != validation.version:
@@ -245,7 +313,9 @@ def train_offline(args, device, rank, world):
     metadata = {
         "semantics_version": 2, "config": config, "schema": train.schema, "train_version": train.version,
         "encoder_data_version": train.encoder_version, "validation_version": validation.version,
-        "reward": {"mode": "shared_team_0", "offline": "reward_team[:,0]",
+        "tabx_reward": train.reward_identity, "reward_audit": reward_audit(mode),
+        "reward": {"mode": "shared_team_0",
+                   "offline": "transitions/reward[:,0]" if mode == POSITIVE_ALIVE else "reward_team[:,0]",
                    "return": "sum of undiscounted team rewards"},
         "action_labels": labels, "index_version": None,
     }
@@ -268,14 +338,8 @@ def train_offline(args, device, rank, world):
     if not args.dt_updates:
         return
 
-    if args.encoder_checkpoint:
-        state = load_checkpoint(args.encoder_checkpoint)
-        check_model(state, train.schema, config)
-        if (state.get("semantics_version") != 2 or state["stage"] != "em"
-                or state["encoder_data_version"] != train.encoder_version
-                or state["config"]["observation_scaling"] != config["observation_scaling"]):
-            raise ValueError("Train a corrected encoder with the same behavior data and observation scales")
-        encoder = {key: value for key, value in state["model"].items() if not key.startswith("DT")}
+    if encoder_state is not None:
+        encoder = {key: value for key, value in encoder_state["model"].items() if not key.startswith("DT")}
         missing, unexpected = model.load_state_dict(encoder, strict=False)
         if unexpected or any(not key.startswith("DT") for key in missing):
             raise ValueError("Incomplete MAICC encoder checkpoint")
@@ -333,9 +397,14 @@ def evaluate_checkpoint(args, device):
         raise ValueError("Evaluation requires a DT checkpoint with a saved DEM index version")
     config = state["config"]
     labels = state["action_labels"]
+    identity = checkpoint_reward(state)
     train = Records(args.train_records, config["episode_limit"], labels)
+    mode = check_reward_data(config, labels, train)
     if tuple(state["schema"]) != train.schema or state["train_version"] != train.version:
         raise ValueError("Evaluation requires the checkpoint's training records and model schema")
+    bank_hash = file_digest(args.task_bank)
+    if mode == POSITIVE_ALIVE and bank_hash not in train.bank_hashes:
+        raise ValueError("Evaluation task bank does not match the training bank_hash")
     train.observation_scale = config["observation_scaling"]
 
     model = TABXAgent(config, train.schema).to(device)
@@ -360,7 +429,8 @@ def evaluate_checkpoint(args, device):
         "mode": "evaluation", "checkpoint": str(checkpoint_path), "optimizer_step": state["state"]["optimizer_step"],
         "config": config, "schema": train.schema, "train_version": train.version, "action_labels": labels,
         "index_version": memory.version, "index_path": str(memory.path.resolve()), "enemy_policy": env.enemy_policy,
-        "task_bank_sha256": file_digest(args.task_bank), "eval_protocol_version": digest(protocol),
+        "task_bank_sha256": bank_hash, "eval_protocol_version": digest(protocol),
+        "tabx_reward": identity, "reward_audit": reward_audit(mode),
         "tabx_revision": env.provenance["revision"], "tabx_source": env.provenance,
     }
     write_json(run_dir / "run.json", {**metadata, "arguments": vars(args), "command": sys.argv})
@@ -371,6 +441,7 @@ def evaluate_checkpoint(args, device):
                                            checkpoint_path, step, run_dir)
     write_json(run_dir / "eval_summary.json", {
         **summary, "checkpoint": str(checkpoint_path), "enemy_policy": env.enemy_policy,
+        "tabx_reward": identity, "reward_audit": metadata["reward_audit"],
         "latency": latency, "retrieval": retrieval.scalars(),
     })
     logger.log_stat("eval/win_rate", summary["win_rate"], step)
