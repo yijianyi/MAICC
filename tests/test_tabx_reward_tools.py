@@ -1,0 +1,155 @@
+from hashlib import sha256
+from importlib.util import find_spec
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+
+AVAILABLE = find_spec("h5py") and find_spec("jax")
+if AVAILABLE:
+    import h5py
+    from src.tabx_maicc.h5_records import file_digest
+    from src.tabx_reward.spec import POSITIVE_ALIVE, reward_identity
+    from tabx_reward_tools.publish import publish
+    from tabx_reward_tools.reader import discover, load_bank, read_shard
+    from tabx_reward_tools.relabel import process
+    from tabx_reward_tools.verify import verify
+
+
+def make_shard(path, metadata, seed):
+    # First episode is a timeout win. The second ends in mutual destruction.
+    hp = np.array([[100, 100], [100, 60], [90, 60], [100, 100], [0, 0]], np.float32)
+    state = np.zeros((5, 340), np.float32)
+    slots = [0, 10]
+    units = state[:, :280].reshape(5, 20, 14)
+    units[:, slots, 0], units[:, slots, 1], units[:, slots, 12] = hp, hp / 100, hp > 0
+    obs = np.full((5, 10, 378), seed, np.float32)
+    actions = np.ones((3, 10, 1), np.int64)
+    hashes = [sha256(obs[f].tobytes() + state[f].tobytes() + actions[s].tobytes()).hexdigest()
+              for f, s in [(slice(0, 3), slice(0, 2)), (slice(3, 5), slice(2, 3))]]
+    with h5py.File(path, "w") as data:
+        data.attrs["schema_version"] = "tabx-hdf5-2"
+        data.attrs["metadata"] = json.dumps(dict(metadata, unit_slots=slots, label_source="executed_actions"))
+        for key, values, dtype in (
+            ("frame_offsets", [0, 3, 5], "int64"), ("step_offsets", [0, 2, 3], "int64"),
+            ("length", [2, 1], "int64"), ("seed", [seed, seed + 1], "int64"),
+            ("end_reason", [2, 3], "uint8"), ("is_win", [1, 0], "uint8"), ("winner", [0, -1], "int8"),
+            ("return", [1.3, -1], "float64"), ("trajectory_hash", hashes, "S64"),
+            ("ally_hp_ratio", [0.9, 0], "float32"), ("enemy_hp_ratio", [0.6, 0], "float32"),
+        ):
+            data["episodes/" + key] = np.array(values, dtype=dtype)
+        data["frames/state"] = state
+        data["frames/obs"] = obs
+        data["frames/alive"] = units[:, :10, 12].astype("uint8")
+        data["frames/present"] = np.tile(np.eye(1, 10, dtype="uint8"), (5, 1))
+        data["frames/avail_actions"] = np.ones((5, 10, 8), "uint8")
+        data["transitions/actions"] = actions
+        data["transitions/terminated"] = np.array([[0], [1], [1]], "uint8")
+        data["transitions/reward"] = np.array([[0.4], [0.9], [-1]], "float32")
+
+
+def write_manifest(path, metadata):
+    entry = dict(path=path.name, bytes=path.stat().st_size, sha256=file_digest(path))
+    (path.parent / "manifest.json").write_text(json.dumps(dict(metadata=metadata, shards=[entry])))
+
+
+@unittest.skipUnless(AVAILABLE, "requires h5py and JAX")
+class RewardToolsTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "data-split"
+        self.out = self.base / "new" / "data-split"
+        self.bank = self.base / "bank.json"
+        scenario = dict(teams=[[0], [1]], is_disabled=[[False], [False]], healths=[[100], [100]])
+        task = dict(task_id=42, scenario=scenario, zone_scenario=dict(n_zone=0))
+        self.bank.write_text(json.dumps(dict(schema_version="1.0", tasks=[task])))
+        self.digest, self.tasks = load_bank(self.bank)
+        self.original = {}
+        for split, seed in (("train", 11), ("val", 15)):
+            for tier in ("half", "high"):
+                meta = dict(task_id="42", tier=tier, checkpoint_hash="coach-" + tier,
+                            bank_hash=self.digest, layout_version="tabx-entity-slots-v2",
+                            tier_metrics={"old": True}, episode_limit=2)
+                directory = self.root / split / "42" / tier
+                directory.mkdir(parents=True)
+                path = directory / "shard.h5"
+                target = self.base / "data-merged" / f"{split}-{tier}.h5"
+                target.parent.mkdir(exist_ok=True)
+                make_shard(target, meta, seed)
+                path.symlink_to(target)
+                write_manifest(path, meta)
+                self.original[path] = file_digest(path)
+
+    def test_roundtrip_and_reference_run(self):
+        if not find_spec("torch"):
+            self.skipTest("requires PyTorch for Records readback")
+        from src.tabx_maicc.data import Records
+        for split, name in (("train", "train"), ("val", "validation")):
+            records = Records([self.root / split], 512, "behavior")
+            (self.base / f"{name}_split.json").write_text(json.dumps(records.metadata))
+        report = publish(self.root, self.out, self.bank, self.base)
+        self.assertEqual(report["records_check"], "passed")
+        self.assertEqual(report["reward_relabel"], reward_identity(POSITIVE_ALIVE))
+        self.assertEqual(report["summary"]["splits"]["train"]["timeout_wins"], 2)
+        self.assertEqual(verify(self.root, self.out, self.bank, self.base)["summary"], report["summary"])
+        for row in map(json.loads, (self.out / "shard_map.jsonl").read_text().splitlines()):
+            src = self.root / row["source_path"]
+            dst = self.out / row["new_path"]
+            self.assertTrue(src.is_symlink())
+            self.assertFalse(dst.is_symlink() or dst.samefile(src))
+            self.assertEqual(file_digest(src), self.original[src])
+            self.assertEqual(file_digest(dst), row["new_sha256"])
+            with h5py.File(dst, "r") as data:
+                self.assertEqual(data["episodes/return"][0], 2)
+                self.assertAlmostEqual(data["episodes/return"][1], 0.8, places=6)
+                self.assertEqual(json.loads(data.attrs["metadata"])["tier_metrics"], {"old": True})
+        with self.assertRaisesRegex(ValueError, "Already relabeled"):
+            publish(self.out, self.base / "twice", self.bank)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            publish(self.root, self.out, self.bank)
+        with h5py.File(dst, "r+") as data:
+            data["frames/avail_actions"][0, 0, 0] = 0
+        with self.assertRaisesRegex(ValueError, "non-reward"):
+            verify(self.root, self.out, self.bank)
+
+    def test_read_only_audit_and_destination_guards(self):
+        sources = discover(self.root / "train" / "42", self.digest, task="42")
+        summary, _ = process(sources, self.tasks)
+        self.assertEqual(summary["splits"]["42"]["episodes"], 4)
+        for path in self.original:
+            self.assertEqual(file_digest(path), self.original[path])
+        for bad in (self.root / "new", self.base / "data-merged/new"):
+            with self.assertRaisesRegex(ValueError, "outside"):
+                publish(self.root, bad, self.bank)
+        with self.assertRaisesRegex(ValueError, "complete"):
+            publish(self.root / "train", self.out, self.bank)
+        with self.assertRaisesRegex(ValueError, "bank_hash"):
+            discover(self.root, "wrong")
+
+    def test_fail_closed_with_diagnostics_and_original_reward(self):
+        path = next(iter(self.original))
+        with h5py.File(path.resolve(), "r+") as data:
+            data["transitions/reward"][0, 0] = 0
+        meta = json.loads((path.parent / "manifest.json").read_text())["metadata"]
+        write_manifest(path, meta)
+        before = file_digest(path)
+        with self.assertRaisesRegex(ValueError, "seed=11.*old_step_error"):
+            publish(self.root, self.out, self.bank)
+        self.assertFalse(self.out.exists())
+        self.assertTrue(list(self.out.parent.rglob("FAILED.txt")))
+        self.assertEqual(file_digest(path), before)
+
+    def test_rejects_untrusted_actions_and_manifest(self):
+        path = next(iter(self.original))
+        with h5py.File(path.resolve(), "r+") as data:
+            data["transitions/actions"][0, 0, 0] = 2
+        source = discover(self.root, self.digest)[0]
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            read_shard(source, self.tasks)
+        write_manifest(path, source.shard.metadata)
+        with self.assertRaisesRegex(ValueError, "trajectory_hash"):
+            read_shard(discover(self.root, self.digest)[0], self.tasks)

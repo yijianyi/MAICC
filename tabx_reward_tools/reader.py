@@ -56,8 +56,8 @@ def load_bank(path):
     if bank.get("schema_version") != "1.0":
         raise ValueError(f"Unsupported task bank schema in {path}")
     tasks = {str(task["task_id"]): task for task in bank["tasks"]}
-    if len(tasks) != len(bank["tasks"]):
-        raise ValueError(f"Duplicate task_id in {path}")
+    if not tasks or len(tasks) != len(bank["tasks"]):
+        raise ValueError(f"Missing or duplicate task_id in {path}")
     return digest, tasks
 
 
@@ -130,14 +130,22 @@ def check_storage(data):
                 raise ValueError(f"Expected self-contained dataset {name}/{key}")
 
 
-def reset_health(units, slots, meta, task):
+def reset_health(units, slots, meta, task, zone_state):
     """TABX caches parsed_state before applying reset lava. Use actual HP for the new mask."""
     observed = units[0, slots, 0]
     present = np.zeros(20, bool)
     present[slots] = True
     if task is None:
-        if meta.get("n_zone", 0) or not np.all(units[0, slots, 1] == 1):
-            raise ValueError("A task bank is required to verify zones or non-full initial HP")
+        if not np.all(units[0, slots, 1] == 1):
+            raise ValueError("A task bank is required to verify non-full initial HP")
+        # Without the bank accept only unambiguous, full-health starts outside lava.
+        if np.count_nonzero(zone_state[:, 0]) != meta.get("n_zone", 0):
+            raise ValueError("A task bank is required to verify initial zones")
+        for zone in zone_state[zone_state[:, 0] == 1]:
+            axes = zone[3:5]
+            positions = units[0, slots, 2:4]
+            if (axes <= 0).any() or ((((positions - zone[1:3]) / axes)**2).sum(1) <= 1.000001).any():
+                raise ValueError("A task bank is required to verify initial lava damage")
         return present, observed, observed
 
     sc = task["scenario"]
@@ -208,7 +216,7 @@ def read_episode(arrays, span, i, meta, slots, task):
     units = state[:, :280].reshape(n + 1, 20, 14)
     hp = units[:, :, 0].copy()
     alive = units[:, :, 12] > 0
-    present, maximum, reset = reset_health(units, slots, meta, task)
+    present, maximum, reset = reset_health(units, slots, meta, task, state[0, 280:].reshape(10, 6))
     if not np.all(arrays["frames"]["present"][frames] == present[:10]):
         raise ValueError("frames/present disagrees with unit_slots")
     if not np.array_equal(arrays["frames"]["alive"][frames], alive[:, :10]):
@@ -265,6 +273,9 @@ def read_shard(source, tasks):
             if count != meta.get(name, count):
                 raise ValueError(f"Invalid {name} in {shard.path}")
         spans = [span for span, _ in scan_h5_shard(shard, LIMIT)]
+        for name in ("frames/state", "frames/avail_actions"):
+            if name not in data:
+                raise ValueError(f"Missing {name} in {shard.path}")
         for field, dtype in (("return", "float64"), ("trajectory_hash", "S64"), ("is_win", "uint8"),
                              ("winner", "int8"), ("ally_hp_ratio", "float32"), ("enemy_hp_ratio", "float32")):
             ds = data[f"episodes/{field}"]
@@ -272,6 +283,8 @@ def read_shard(source, tasks):
                 raise ValueError(f"Invalid episodes/{field} in {shard.path}")
         arrays = {group: {key: ds[:] for key, ds in data[group].items()}
                   for group in ("episodes", "frames", "transitions")}
+        if (arrays["frames"]["avail_actions"] > 1).any():
+            raise ValueError(f"Non-binary frames/avail_actions in {shard.path}")
     if not verified.matches(shard):
         raise ValueError(f"Shard changed during audit: {shard.path}")
     episodes = []
