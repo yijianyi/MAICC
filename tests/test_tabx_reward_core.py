@@ -133,3 +133,30 @@ class RewardCoreTests(unittest.TestCase):
         np.testing.assert_array_equal(batch[1][:, 127:], 0)
         for actual, expected in zip(batch[0], final):
             np.testing.assert_allclose(actual[0], expected, atol=1e-7)
+
+    def test_float32_reduction_order_is_independent_of_batch_and_jit_context(self):
+        # Long, unequal, non-integer HP sequences expose one-tick changes from
+        # reduction order and from fusing component products with their sums.
+        rng = np.random.default_rng(42)
+        hp = rng.uniform(200, 1000, (8, 1, 20)) - rng.uniform(0, 2, (8, 513, 20)).cumsum(1)
+        hp = np.maximum(hp, 0).astype(np.float32)
+        teams = np.repeat([0, 1], 10)
+        present = np.ones(20, bool)
+        done = np.arange(512) == 511
+        win = np.array([False, True])
+        valid = np.ones(512, bool)
+        batched = jax.jit(jax.vmap(replay, in_axes=(0, 0, None, None, None, None, None)))
+        _, rewards, stats = batched(hp, hp > 0, present, teams, done, win, valid)
+        single = jax.jit(replay)
+        for i, frames in enumerate(hp):
+            _, actual, metrics = single(frames, frames > 0, present, teams, done, win, valid)
+            np.testing.assert_array_equal(rewards[i], actual)
+            for name in metrics:
+                np.testing.assert_array_equal(stats[name][i], metrics[name])
+        online = jax.jit(reward_step)
+        state = init_reward(hp[0, 0], hp[0, 0] > 0, present, teams)
+        issued = []
+        for t, frame in enumerate(hp[0, 1:]):
+            state, reward, _ = online(state, frame, frame > 0, done[t], win)
+            issued.append(reward)
+        np.testing.assert_array_equal(np.stack(issued), rewards[0])
