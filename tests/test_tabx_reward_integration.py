@@ -138,6 +138,47 @@ class RewardIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NPY"):
             Records([self.root], 512, "behavior")
 
+    def test_only_legacy_can_be_truncated(self):
+        legacy = Records(self.args.train_records, 1, "behavior")
+        self.assertEqual(legacy.counts["capped"], 7)
+        self.assertEqual(legacy.episodes[0].length, 1)
+        tag(self.train, self.bank_hash)
+        with self.assertRaisesRegex(ValueError, r"data.h5.*truncated.*seed=1, source_length=2, "
+                                                r"episode_limit=1, capped_episodes=7"):
+            Records(self.args.train_records, 1, "behavior")
+        for limit in (2, 128):
+            records = Records(self.args.train_records, limit, "behavior")
+            self.assertEqual(records.counts["capped"], 0)
+            self.assertEqual(records.load(0).rewards.sum(), 2)
+
+    def test_validation_rejects_truncation(self):
+        longer = collection(self.root / "longer", [(10, 3, 2)])
+        self.args.validation_records = [longer.parent]
+        tag(self.train, self.bank_hash)
+        tag(longer, self.bank_hash)
+        with self.assertRaisesRegex(ValueError, "longer.*truncated.*seed=10"):
+            entry.training_records(self.args, 2, "behavior", 0, 1, config=self.config)
+
+    def test_entry_rejects_previously_capped_records(self):
+        tag(self.train, self.bank_hash)
+        tag(self.val, self.bank_hash)
+        train, val = entry.training_records(self.args, 2, "behavior", 0, 1, config=self.config)
+        for name, records in (("train", train), ("validation", val)):
+            with self.subTest(split=name), patch.dict(records.counts, capped=1):
+                with self.assertRaisesRegex(ValueError, f"{name} contains 1 truncated"):
+                    entry.check_reward_data(self.config, "behavior", train, val)
+
+    def test_eval_rejects_truncated_training_records_before_model_load(self):
+        tag(self.train, self.bank_hash)
+        self.args.evaluate_checkpoint = self.root / "dt.pt"
+        state = dict(semantics_version=2, stage="dt", index_version="fixture", action_labels="behavior",
+                     config=dict(self.config, episode_limit=1), reward={"mode": "shared_team_0"},
+                     tabx_reward=reward_identity(POSITIVE_ALIVE))
+        with patch.object(entry, "load_checkpoint", return_value=state), patch.object(entry, "TABXAgent") as model:
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                entry.evaluate_checkpoint(self.args, torch.device("cpu"))
+            model.assert_not_called()
+
     def test_ddp_reports_peer_failure(self):
         def gather(outputs, error):
             self.assertIsNone(error)

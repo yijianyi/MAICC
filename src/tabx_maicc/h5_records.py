@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.tabx_reward.spec import POSITIVE_ALIVE, validate_reward_identity
+from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, validate_reward_identity
 
 
 H5_SCHEMA = (10, 378, 8)
@@ -119,7 +119,7 @@ def check_reward_metadata(shard, metadata):
     if tagged != ("reward_relabel" in metadata):
         raise ValueError(f"{shard.path}: reward_relabel present on only one of HDF5 and manifest")
     if not tagged:
-        return
+        return LEGACY
     identity = validate_reward_identity(shard.metadata["reward_relabel"], source=f"{shard.path} manifest")
     validate_reward_identity(metadata["reward_relabel"], identity["mode"], source=f"{shard.path} HDF5")
     if identity["mode"] == POSITIVE_ALIVE:
@@ -128,10 +128,11 @@ def check_reward_metadata(shard, metadata):
                 raise ValueError(f"{shard.path}: HDF5 and manifest disagree on {key}")
         if metadata.get("layout_version") != "tabx-entity-slots-v2":
             raise ValueError(f"{shard.path}: positive_alive_v1 requires layout_version tabx-entity-slots-v2")
+    return identity["mode"]
 
 
 def scan_h5_shard(shard, limit):
-    """Yield episode offsets and active ally masks for capped transitions."""
+    """Yield episode offsets and active ally masks. Only legacy records may be capped."""
     import h5py
 
     path = shard.path
@@ -145,7 +146,7 @@ def scan_h5_shard(shard, limit):
                 any(field in metadata and str(metadata[field]) != str(shard.metadata[field])
                     for field in ("task_id", "tier", "checkpoint_hash"))):
             raise ValueError(f"HDF5 collection identity does not match its manifest: {path}")
-        check_reward_metadata(shard, metadata)
+        reward_mode = check_reward_metadata(shard, metadata)
 
         def dataset(name, shape, dtype):
             value = data.get(name)
@@ -166,6 +167,15 @@ def scan_h5_shard(shard, limit):
             raise ValueError(f"Invalid HDF5 frame/step offsets in {path}")
 
         seeds = dataset("episodes/seed", (n,), "int64")[:]
+        if reward_mode == POSITIVE_ALIVE:
+            capped = np.flatnonzero(lengths > limit)
+            if capped.size:
+                i = capped[0]
+                raise ValueError(
+                    f"{path}: {reward_mode} does not allow truncated episodes. "
+                    f"seed={seeds[i]}, source_length={lengths[i]}, episode_limit={limit}, "
+                    f"capped_episodes={capped.size}"
+                )
         reasons = dataset("episodes/end_reason", (n,), "uint8")[:]
         if not np.isin(reasons, (1, H5_TIMEOUT, 3)).all():
             raise ValueError(f"Invalid HDF5 end reason in {path}")

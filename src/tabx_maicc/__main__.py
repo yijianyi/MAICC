@@ -130,6 +130,10 @@ def check_reward_data(config, labels, train, validation=None):
             continue
         validate_reward_identity(records.reward_identity, mode, source=f"{name} records")
         if mode == POSITIVE_ALIVE:
+            capped = records.counts.get("capped", 0)
+            if capped:
+                raise ValueError(f"{name} contains {capped} truncated episodes. "
+                                 f"{mode} requires complete trajectories including terminal rewards.")
             if labels != "behavior" or any(r.get("format") != "tabx-hdf5-2" for r in records.records.values()):
                 raise ValueError(f"{mode} requires behavior labels and HDF5 v2 records")
             if any(config[key] != spec[key] for key in ("min_return", "max_return")):
