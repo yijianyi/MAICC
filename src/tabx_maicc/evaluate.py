@@ -10,6 +10,7 @@ import numpy as np
 import torch as th
 
 from src.components.epsilon_schedules import DecayThenFlatSchedule
+from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec
 
 from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
 from .memory import Query, decision_batch
@@ -45,9 +46,11 @@ def tabx_source(repo, protocol_revision):
 
 
 class TABXRollout:
-    def __init__(self, repo, bank_path, protocol, schema, limit, scaling=None):
+    def __init__(self, repo, bank_path, protocol, schema, limit, scaling=None, *, reward_mode=LEGACY):
         import src
 
+        resolve_spec(reward_mode)
+        self.reward_mode = reward_mode
         repo, revision = tabx_source(repo, protocol["tabx_revision"])
         source = str(repo / "src")
         if source not in src.__path__:
@@ -74,6 +77,9 @@ class TABXRollout:
         selected = {case["task"] for case in protocol["tasks"]}
         self.params, env_config = load_task_params(bank_path, selected, protocol["physics"])
         self.env = environment.TABX(cfg=env_config, max_episode_steps=limit)
+        if reward_mode == POSITIVE_ALIVE:
+            from .reward_wrapper import TABXPositiveAliveWrapper
+            self.env = TABXPositiveAliveWrapper(self.env)
         self.allies = tuple(self.env.ally_keys)
         self.enemies = tuple(self.env.enemy_keys)
         first = self.allies[0]
@@ -100,6 +106,7 @@ class TABXRollout:
             raise ValueError("TABX evaluation observation fields do not match the train scales")
 
     def reset(self, task, seed):
+        self.last_combat_stats = None
         self.key, key = self.jax.random.split(self.jax.random.key(seed))
         self.obs, self.state = self.reset_fn(key, self.params[task])
         self.targets = {unit: self.empty_target() for unit in self.env.unit_keys}
@@ -136,6 +143,21 @@ class TABXRollout:
         timeout = bool(np.asarray(info["truncation"]).reshape(-1)[0])
         done = bool(np.asarray(dones["__all__"]))
         win = bool(np.asarray(info["is_win"]).reshape(-1)[0])
+        if self.reward_mode == POSITIVE_ALIVE:
+            if not bool(info["reward_inputs_valid"]):
+                raise ValueError("Invalid TABX team mask, non-finite unit HP or non-finite reward")
+            if done:
+                # Pull only the two-team aggregates, once per episode.
+                components, alive, hp, deaths, dense, bonus = self.jax.device_get((
+                    self.state["positive_alive"].component_sums, info["alive_fraction"], info["hp_fraction"],
+                    info["deaths"], info["cumulative_dense_reward"], info["done_reward"]))
+                self.last_combat_stats = {
+                    "ally_alive_ratio": float(alive[0]), "ally_hp_ratio": float(hp[0]),
+                    "ally_deaths": int(deaths[0]), "enemy_deaths": int(deaths[1]),
+                    "damage_sum": float(components[0, 0]), "kill_sum": float(components[1, 0]),
+                    "alive_sum": float(components[2, 0]), "dense_sum": float(dense[0]),
+                    "win_bonus": float(bonus[0]),
+                }
         return float(np.asarray(rewards)[0]), done, timeout, win
 
 
@@ -182,6 +204,9 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
     latency, retrieval = Latency(device), Metrics()
     rows = []
     limit = config["episode_limit"]
+    mode = config.get("tabx_reward_mode", LEGACY)
+    if mode != getattr(env, "reward_mode", LEGACY):
+        raise ValueError("Rollout reward mode does not match checkpoint configuration")
     schedule = DecayThenFlatSchedule(1, 0.001, 1, decay="exp")
     for case in protocol["tasks"]:
         memory.online.clear()
@@ -245,6 +270,13 @@ def rollouts(model, memory, config, env, protocol, device, checkpoint, step, dir
                        action_trace_sha256=sha256(np.asarray(action_history, dtype="<i8").tobytes()).hexdigest(),
                        win=win, episode_length=len(rewards), timeout=timeout, index_version=memory.version,
                        **{"return": sum(rewards)})
+            if mode == POSITIVE_ALIVE:
+                total = row["return"]
+                stats = env.last_combat_stats
+                if (not stats or min(rewards) < 0 or not (total == 2 if win else 0 <= total <= 1)
+                        or total != stats["dense_sum"] + stats["win_bonus"]):
+                    raise ValueError(f"Invalid {mode} return for task {task}, seed {seed}: win={win}, return={total}")
+                row.update(reward_mode=mode, **stats)
             append_json(directory / "episodes.jsonl", row)
             rows.append(row)
             if number < len(seeds):

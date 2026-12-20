@@ -149,12 +149,18 @@ def reward_audit(mode):
             return ""
 
     pin = git("ls-tree", "HEAD", "--", "TABX").split()
-    return {
+    audit = {
         "maicc_commit": git("rev-parse", "HEAD") or None,
         "tabx_revision": pin[2] if len(pin) == 4 else None,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "spec": resolve_spec(mode),
     }
+    if mode == POSITIVE_ALIVE:
+        wrapper = Path(__file__).with_name("reward_wrapper.py")
+        audit.update(wrapper=str(wrapper.relative_to(root)), wrapper_sha256=file_digest(wrapper),
+                     offline_outcome="EPyMARL is_win, post-action elimination and raw HP timeout",
+                     online_outcome="Pinned TABX is_win, cached team_dones and four-decimal HP")
+    return audit
 
 
 def write_json(path, value):
@@ -336,6 +342,8 @@ def train_offline(args, device, rank, world):
         em_checkpoint = run_training(model, train, validation, None, config, "em", args.em_updates,
                                      run_dir / "em", logger, device, rank, world, dict(metadata, stage="em"))
     if not args.dt_updates:
+        if rank == 0:
+            logger.jsonl.close()
         return
 
     if encoder_state is not None:
@@ -388,6 +396,7 @@ def train_offline(args, device, rank, world):
         run["final_checkpoint"] = str(final_checkpoint)
         write_json(run_dir / "run.json", run)
         logger.console_logger.info("Final DT checkpoint %s", final_checkpoint)
+        logger.jsonl.close()
 
 
 def evaluate_checkpoint(args, device):
@@ -398,6 +407,14 @@ def evaluate_checkpoint(args, device):
     config = state["config"]
     labels = state["action_labels"]
     identity = checkpoint_reward(state)
+    if checkpoint_path.parent.name == "checkpoints" and checkpoint_path.parent.parent.name == "dt":
+        run_file = checkpoint_path.parents[2] / "run.json"
+        if run_file.is_file():
+            run = json.loads(run_file.read_text())
+            validate_reward_identity(checkpoint_reward(run, str(run_file)), identity["mode"], source=str(run_file))
+            if identity["mode"] == POSITIVE_ALIVE and any(
+                    run.get(k) != state[k] for k in ("index_version", "train_version", "validation_version")):
+                raise ValueError(f"Checkpoint and {run_file} use different data or index versions")
     train = Records(args.train_records, config["episode_limit"], labels)
     mode = check_reward_data(config, labels, train)
     if tuple(state["schema"]) != train.schema or state["train_version"] != train.version:
@@ -414,11 +431,14 @@ def evaluate_checkpoint(args, device):
     memory = Memory(model, train, config, index_root, device)
     if state["index_version"] != memory.version:
         raise ValueError("Checkpoint index version does not match its frozen encoder or training data")
+    if (mode == POSITIVE_ALIVE and args.index_root and not memory.path.is_dir()
+            and any(index_root.rglob("returns.npy"))):
+        raise ValueError(f"Supplied index root does not contain checkpoint index {memory.version}")
 
     protocol = load_protocol(args.eval_protocol)
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema,
-                      config["episode_limit"], train.observation_scale)
+                      config["episode_limit"], train.observation_scale, reward_mode=mode)
     run_dir, logger = start_run(args, config, rank=0, world=1)
     logger.console_logger.info("TABX environment %s at %s, enemy policy %s",
                                env.provenance["environment_module"], env.provenance["revision"], env.enemy_policy)
@@ -447,6 +467,7 @@ def evaluate_checkpoint(args, device):
     logger.log_stat("eval/win_rate", summary["win_rate"], step)
     logger.console_logger.info("MAICC vs TABX Medium: %d/%d wins (%.2f%%)",
                                summary["wins"], summary["episodes"], 100 * summary["win_rate"])
+    logger.jsonl.close()
 
 
 if __name__ == "__main__":

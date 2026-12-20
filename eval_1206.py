@@ -1,8 +1,9 @@
-"""在服务器的 MAICC 仓库根目录执行 python /tmp/eval_1206.py smoke 或 full。"""
+"""在 MAICC 仓库根目录执行 python eval_1206.py smoke、full 或 heldout。"""
 
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -10,6 +11,8 @@ from statistics import mean
 import subprocess
 import sys
 from tempfile import mkdtemp
+
+from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, reward_identity, validate_reward_identity
 
 
 BASE = Path("/mnt/cfs/shaopt/data/MARL/yxq/MAICC/1206-32tasks/maicc_runs/medium-RWU3gPLQ")
@@ -50,6 +53,8 @@ def protocol(run, mode, revision):
         raise SystemExit("275 或 647 在训练或验证数据中，无法作为未见任务评估。")
     if mode == "smoke" and "23" not in seen:
         raise SystemExit("训练清单中没有预定的试跑任务 23，请核对 checkpoint。")
+    if mode == "full" and len(seen) != 30:
+        raise SystemExit("完整评估需要原协议中的 30 个训练任务。")
     ids = {"smoke": ["23"], "full": sorted(seen, key=int), "heldout": sorted(held, key=int)}[mode]
     used = {int(key.rsplit("/seed-", 1)[1]) for s in (train, val)
             for key in s["episodes"] if "/seed-" in key}
@@ -58,6 +63,36 @@ def protocol(run, mode, revision):
         raise SystemExit("评估种子与原数据重叠，请检查数据划分。")
     return {"tabx_revision": revision, "physics": "default",
             "tasks": [{"task": task, "seeds": seeds} for task in ids]}
+
+
+def check_combat(episodes):
+    for row in episodes:
+        if row.get("reward_mode") != POSITIVE_ALIVE:
+            raise ValueError("对局记录的奖励模式与评估版本不一致。")
+        won, total = row["win"], row["return"]
+        dense, bonus = row["dense_sum"], row["win_bonus"]
+        components = [row[name] for name in ("damage_sum", "kill_sum", "alive_sum")]
+        if (not (total == 2 if won else 0 <= total <= 1) or not 0 <= dense <= 1
+                or total != dense + bonus or (not won and bonus != 0)
+                or not all(math.isfinite(v) and v >= 0 for v in components)
+                or not math.isclose(sum(components), dense, abs_tol=1e-5)
+                or not all(0 <= row[k] <= 1 for k in ("ally_alive_ratio", "ally_hp_ratio"))
+                or not all(0 <= row[k] <= 10 for k in ("ally_deaths", "enemy_deaths"))):
+            raise ValueError(f"战斗统计与回报不一致，任务 {row['task']}，种子 {row['seed']}")
+
+
+def combat_report(out, groups):
+    with (out / "combat_metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["task", "episodes", "wins", "win_rate", "win_samples", "win_ally_alive_ratio",
+                         "win_ally_hp_ratio", "mean_ally_deaths", "mean_enemy_deaths"])
+        for task, rows in groups.items():
+            wins = [row for row in rows if row["win"]]
+            writer.writerow([task, len(rows), len(wins), len(wins) / len(rows), len(wins),
+                             mean(e["ally_alive_ratio"] for e in wins) if wins else None,
+                             mean(e["ally_hp_ratio"] for e in wins) if wins else None,
+                             mean(e["ally_deaths"] for e in rows), mean(e["enemy_deaths"] for e in rows)])
+    print("战斗统计", out / "combat_metrics.csv")
 
 
 def report(out, plan):
@@ -70,11 +105,24 @@ def report(out, plan):
         raise SystemExit("对局记录和评估协议不一致，请检查输出。")
     if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
         raise SystemExit("对局记录和胜率汇总不一致。")
+    identity = validate_reward_identity(summary.get("tabx_reward", reward_identity(LEGACY)), source=summary_path)
+    run_file = summary_path.parent / "run.json"
+    if run_file.is_file():
+        run = read(run_file)
+        validate_reward_identity(run.get("tabx_reward", reward_identity(LEGACY)), identity["mode"], source=run_file)
+    groups = {"ALL": episodes}
+    for case in plan["tasks"]:
+        task = case["task"]
+        groups[task] = [e for e in episodes if str(e["task"]) == task]
+    if identity["mode"] == POSITIVE_ALIVE:
+        check_combat(episodes)
+        combat_report(out, groups)
+    elif any(e.get("reward_mode", LEGACY) != LEGACY for e in episodes):
+        raise ValueError("旧版评估结果含有其他奖励模式的对局。")
     with (out / "metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow(["task", "episodes", "wins", "win_rate", "mean_return", "mean_length", "timeout_rate"])
-        for task in ["ALL"] + [t["task"] for t in plan["tasks"]]:
-            rows = [e for e in episodes if task == "ALL" or str(e["task"]) == task]
+        for task, rows in groups.items():
             wins = sum(e["win"] for e in rows)
             ret = mean(e["return"] for e in rows)
             length = mean(e["episode_length"] for e in rows)
