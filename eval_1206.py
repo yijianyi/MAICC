@@ -1,6 +1,7 @@
 """在 MAICC 仓库根目录执行 python eval_1206.py smoke、full 或 heldout。"""
 
 import argparse
+from collections import Counter
 import csv
 import json
 import math
@@ -17,6 +18,19 @@ from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, reward_identity, valida
 
 BASE = Path("/mnt/cfs/shaopt/data/MARL/yxq/MAICC/1206-32tasks/maicc_runs/medium-RWU3gPLQ")
 BANK = Path("/mnt/cfs/shaopt/data/MARL/task_file/1106_tasks_merged_multiagent.json")
+
+FULL_TASKS = (
+    "23", "25", "130", "147", "173",
+    "208", "329", "357", "373", "382",
+    "383", "396", "403", "419", "426",
+    "492", "520", "523", "651", "657",
+    "1340", "2583", "2619", "3068", "4303",
+    "4714", "5030", "5110", "5869", "6481",
+)
+HELDOUT_TASKS = ("275", "647")
+SMOKE_TASKS = ("23",)
+FULL_SEEDS = tuple(range(101, 121))
+SMOKE_SEEDS = tuple(range(121, 125))
 
 
 def read(path):
@@ -44,25 +58,56 @@ def training_run(base, checkpoint):
     return checkpoint, run, read(run / "run.json")
 
 
+def validate_full_tasks(split, name):
+    counts = split["episodes_per_task"]
+    expected, actual = set(FULL_TASKS), set(counts)
+    if actual != expected:
+        raise SystemExit(f"{name} 与原始 1206 评估任务不一致。缺少任务 {sorted(expected - actual)}，"
+                         f"额外任务 {sorted(actual - expected)}。")
+    for task, count in counts.items():
+        if type(count) is not int or count <= 0:
+            raise SystemExit(f"{name} 任务 {task} 没有有效轨迹。")
+
+    # The 1206 HDF5 keys encode h5/<task>/<tier>/<checkpoint>/seed-<seed>.
+    observed = Counter()
+    for key in split["episodes"]:
+        parts = key.split("/") if isinstance(key, str) else []
+        if (len(parts) != 5 or parts[0] != "h5" or not parts[4].startswith("seed-")
+                or not parts[4][5:].isdecimal()):
+            raise SystemExit(f"{name} 中的 HDF5 轨迹编号无效 {key!r}。")
+        observed[parts[1]] += 1
+    if observed != counts:
+        different = sorted(task for task in expected | observed.keys() if observed[task] != counts.get(task))
+        raise SystemExit(f"{name} 的 episodes 与 episodes_per_task 计数不一致，涉及任务 {different}。")
+
+
 def protocol(run, mode, revision):
     train = read(run / "train_split.json")
     val = read(run / "validation_split.json")
     seen = set(train["episodes_per_task"])
-    held = {"275", "647"}
-    if mode == "heldout" and held & (seen | set(val["episodes_per_task"])):
-        raise SystemExit("275 或 647 在训练或验证数据中，无法作为未见任务评估。")
-    if mode == "smoke" and "23" not in seen:
-        raise SystemExit("训练清单中没有预定的试跑任务 23，请核对 checkpoint。")
-    if mode == "full" and len(seen) != 30:
-        raise SystemExit("完整评估需要原协议中的 30 个训练任务。")
-    ids = {"smoke": ["23"], "full": sorted(seen, key=int), "heldout": sorted(held, key=int)}[mode]
+    if mode == "full":
+        validate_full_tasks(train, "train")
+        validate_full_tasks(val, "validation")
+        ids, seeds = FULL_TASKS, FULL_SEEDS
+    elif mode == "smoke":
+        if not set(SMOKE_TASKS).issubset(seen):
+            raise SystemExit("训练清单中没有预定的试跑任务 23，请核对 checkpoint。")
+        ids, seeds = SMOKE_TASKS, SMOKE_SEEDS
+    elif mode == "heldout":
+        overlap = set(HELDOUT_TASKS) & (seen | set(val["episodes_per_task"]))
+        if overlap:
+            raise SystemExit(f"未见任务出现在训练或验证数据中 {sorted(overlap)}。")
+        ids, seeds = HELDOUT_TASKS, FULL_SEEDS
+    else:
+        raise ValueError(f"Unknown evaluation mode {mode}")
+
     used = {int(key.rsplit("/seed-", 1)[1]) for s in (train, val)
             for key in s["episodes"] if "/seed-" in key}
-    seeds = list(range(121, 125) if mode == "smoke" else range(101, 121))
-    if used.intersection(seeds):
-        raise SystemExit("评估种子与原数据重叠，请检查数据划分。")
+    overlap = used.intersection(seeds)
+    if overlap:
+        raise SystemExit(f"评估种子与原数据重叠 {sorted(overlap)}，请检查数据划分。")
     return {"tabx_revision": revision, "physics": "default",
-            "tasks": [{"task": task, "seeds": seeds} for task in ids]}
+            "tasks": [{"task": task, "seeds": list(seeds)} for task in ids]}
 
 
 def check_combat(episodes):
