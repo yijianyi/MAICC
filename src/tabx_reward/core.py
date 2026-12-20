@@ -44,7 +44,15 @@ def reward_step(state, hp_after, alive_after, done, is_win_by_team):
     dead = state.ever_dead | (~live & state.mask.any(axis=0))
 
     def team_sum(values):
-        return jnp.where(state.mask, values, 0).sum(axis=1)
+        masked = jnp.where(state.mask, values, 0)
+        if values.dtype == jnp.bool_:
+            return masked.sum(axis=1)
+        # A general float reduction can change order between a single JIT step
+        # and a batched scan. Sum in the fixed slot order in both computations.
+        total = masked[:, 0]
+        for i in range(1, masked.shape[1]):
+            total = total + masked[:, i]
+        return total
 
     counts = state.mask.sum(axis=1).astype(jnp.float32)
     totals = team_sum(state.hp0)
@@ -55,9 +63,11 @@ def reward_step(state, hp_after, alive_after, done, is_win_by_team):
     hp_fraction = jnp.clip(team_sum(hp) / totals, 0, 1)
     survival = SPEC["alive_unit_weight"] * alive_fraction + SPEC["alive_hp_weight"] * hp_fraction
     progress = SPEC["progress_damage_weight"] * damage + SPEC["progress_kill_weight"] * kills
-    r_damage = SPEC["damage_reward"] * damage
-    r_kill = SPEC["kill_reward"] * kills
-    r_alive = SPEC["alive_reward"] * survival * progress
+    # Materialize each nonnegative float32 term before addition so that XLA
+    # cannot contract a different multiply-add in scan and standalone step.
+    r_damage = jnp.maximum(0, SPEC["damage_reward"] * damage)
+    r_kill = jnp.maximum(0, SPEC["kill_reward"] * kills)
+    r_alive = jnp.maximum(0, SPEC["alive_reward"] * survival * progress)
     dense = r_damage + r_kill + r_alive
 
     # Round the cumulative amount, never each increment. Issued ticks are exact in float32.
