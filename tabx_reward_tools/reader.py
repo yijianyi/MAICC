@@ -12,6 +12,7 @@ from src.tabx_maicc.h5_records import H5Shard, file_digest, scan_h5_shard, verif
 
 
 LIMIT = 512
+IDLE_ACTION = 7
 TEAMS = np.repeat(np.arange(2, dtype=np.int32), 10)
 TOLERANCE = 2e-6
 PHYSICS = Path(__file__).resolve().parents[1] / "TABX/src/tabx/physics/parameters/default.json"
@@ -184,6 +185,40 @@ def reset_health(units, slots, meta, task, zone_state):
     return present, maximum, reset
 
 
+def validate_executed_actions(actions, avail_actions, alive, present):
+    """Check all frame masks and match each executed action to its pre-action frame."""
+    actions = np.asarray(actions)
+    avail = np.asarray(avail_actions)
+    alive = np.asarray(alive, dtype=bool)
+    present = np.asarray(present, dtype=bool)
+    if actions.ndim != 3 or actions.shape[1:] != (10, 1) or actions.dtype.kind not in "iu":
+        raise ValueError("Expected integer executed actions with shape (T, 10, 1)")
+    frame_shape = (len(actions) + 1, 10)
+    if avail.shape != (*frame_shape, 8):
+        raise ValueError("Invalid available action shape")
+    if alive.shape != frame_shape or present.shape != frame_shape:
+        raise ValueError("Invalid alive or present shape")
+    if not np.isin(avail, (0, 1)).all():
+        raise ValueError("Non-binary available actions")
+    if (alive & ~present).any():
+        raise ValueError("Placeholder unit cannot be alive")
+
+    counts = avail.sum(axis=-1)
+    if (counts == 0).any():
+        raise ValueError("Empty legal action set")
+    inactive = ~(alive & present)
+    if (inactive & ((counts != 1) | (avail[..., IDLE_ACTION] != 1))).any():
+        raise ValueError("Inactive units must allow only IDLE")
+
+    executed = actions[..., 0]
+    if ((executed < 0) | (executed >= avail.shape[-1])).any():
+        raise ValueError("Executed action out of range")
+    legal = np.take_along_axis(avail[:-1], actions, axis=-1)[..., 0]
+    if not legal.all():
+        t, agent = np.argwhere(legal == 0)[0]
+        raise ValueError(f"Illegal executed action: step={t}, agent={agent}, action={executed[t, agent]}")
+
+
 def read_episode(arrays, span, i, meta, slots, task):
     n = span.source_length
     frames = slice(span.frame_start, span.frame_start + n + 1)
@@ -205,13 +240,13 @@ def read_episode(arrays, span, i, meta, slots, task):
     for field, values in (("obs", obs), ("state", state), ("reward", old)):
         if not np.isfinite(values).all():
             raise ValueError(f"Non-finite {field}")
-    if (actions < 0).any() or (actions >= 8).any():
-        raise ValueError("Invalid executed actions")
     digest = sha256()
     for x in (obs, state, actions):
         digest.update(np.ascontiguousarray(x))
     if digest.hexdigest().encode() != ep["trajectory_hash"][i]:
         raise ValueError("trajectory_hash mismatch for obs/state/actions")
+    validate_executed_actions(actions, arrays["frames"]["avail_actions"][frames],
+                              arrays["frames"]["alive"][frames], arrays["frames"]["present"][frames])
 
     units = state[:, :280].reshape(n + 1, 20, 14)
     hp = units[:, :, 0].copy()
@@ -283,8 +318,6 @@ def read_shard(source, tasks):
                 raise ValueError(f"Invalid episodes/{field} in {shard.path}")
         arrays = {group: {key: ds[:] for key, ds in data[group].items()}
                   for group in ("episodes", "frames", "transitions")}
-        if (arrays["frames"]["avail_actions"] > 1).any():
-            raise ValueError(f"Non-binary frames/avail_actions in {shard.path}")
     if not verified.matches(shard):
         raise ValueError(f"Shard changed during audit: {shard.path}")
     episodes = []

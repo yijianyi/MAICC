@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib.util import find_spec
 import json
@@ -26,7 +27,11 @@ def make_shard(path, metadata, seed):
     units = state[:, :280].reshape(5, 20, 14)
     units[:, slots, 0], units[:, slots, 1], units[:, slots, 12] = hp, hp / 100, hp > 0
     obs = np.full((5, 10, 378), seed, np.float32)
-    actions = np.ones((3, 10, 1), np.int64)
+    actions = np.full((3, 10, 1), 7, np.int64)
+    actions[:, 0, 0] = 1
+    avail = np.zeros((5, 10, 8), np.uint8)
+    avail[:, :, 7] = 1
+    avail[units[:, :10, 12].astype(bool)] = 1
     hashes = [sha256(obs[f].tobytes() + state[f].tobytes() + actions[s].tobytes()).hexdigest()
               for f, s in [(slice(0, 3), slice(0, 2)), (slice(3, 5), slice(2, 3))]]
     with h5py.File(path, "w") as data:
@@ -44,7 +49,7 @@ def make_shard(path, metadata, seed):
         data["frames/obs"] = obs
         data["frames/alive"] = units[:, :10, 12].astype("uint8")
         data["frames/present"] = np.tile(np.eye(1, 10, dtype="uint8"), (5, 1))
-        data["frames/avail_actions"] = np.ones((5, 10, 8), "uint8")
+        data["frames/avail_actions"] = avail
         data["transitions/actions"] = actions
         data["transitions/terminated"] = np.array([[0], [1], [1]], "uint8")
         data["transitions/reward"] = np.array([[0.4], [0.9], [-1]], "float32")
@@ -83,6 +88,69 @@ class RewardToolsTests(unittest.TestCase):
                 path.symlink_to(target)
                 write_manifest(path, meta)
                 self.original[path] = file_digest(path)
+
+    @contextmanager
+    def edit_first(self):
+        """Keep both hash layers valid so corruption reaches the semantic checks."""
+        path = next(iter(self.original))
+        metadata = json.loads((path.parent / "manifest.json").read_text())["metadata"]
+        with h5py.File(path.resolve(), "r+") as data:
+            yield data
+            frames = data["episodes/frame_offsets"][:]
+            steps = data["episodes/step_offsets"][:]
+            for i in range(len(steps) - 1):
+                f, s = slice(*frames[i:i + 2]), slice(*steps[i:i + 2])
+                digest = sha256(data["frames/obs"][f].tobytes() + data["frames/state"][f].tobytes()
+                                + data["transitions/actions"][s].tobytes())
+                data["episodes/trajectory_hash"][i] = digest.hexdigest()
+        write_manifest(path, metadata)
+
+    def read_first(self):
+        return read_shard(discover(self.root, self.digest)[0], self.tasks)
+
+    def test_uses_pre_action_mask(self):
+        with self.edit_first() as data:
+            data["frames/avail_actions"][1, 0, 1] = 0
+            data["transitions/actions"][1, 0, 0] = 2
+        self.assertEqual(len(self.read_first()), 2)
+
+    def test_reject_illegal_executed_action(self):
+        with self.edit_first() as data:
+            data["frames/avail_actions"][0, 0, 1] = 0
+        with self.assertRaisesRegex(ValueError, "seed=11.*Illegal executed action: step=0, agent=0, action=1"):
+            self.read_first()
+
+    def test_reject_non_idle_inactive_unit(self):
+        with self.edit_first() as data:
+            data["transitions/actions"][2, 1, 0] = 1
+        with self.assertRaisesRegex(ValueError, "seed=12.*Illegal executed action: step=0, agent=1"):
+            self.read_first()
+
+    def test_reject_invalid_frame_masks(self):
+        cases = (
+            ("avail_actions", (0, 1, 3), 1, "Inactive units must allow only IDLE"),
+            ("avail_actions", (4, 0, 3), 1, "Inactive units must allow only IDLE"),
+            ("avail_actions", (2, 0), 0, "Empty legal action set"),
+            ("avail_actions", (0, 0, 2), 2, "Non-binary available actions"),
+            ("alive", (0, 1), 1, "Placeholder unit cannot be alive"),
+        )
+        for field, index, value, message in cases:
+            with self.subTest(field=field, index=index):
+                with self.edit_first() as data:
+                    original = data["frames/" + field][index]
+                    data["frames/" + field][index] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    self.read_first()
+                with self.edit_first() as data:
+                    data["frames/" + field][index] = original
+
+    def test_reject_out_of_range_action(self):
+        for action in (-1, 8):
+            with self.subTest(action=action):
+                with self.edit_first() as data:
+                    data["transitions/actions"][0, 0, 0] = action
+                with self.assertRaisesRegex(ValueError, "Executed action out of range"):
+                    self.read_first()
 
     def test_roundtrip_and_reference_run(self):
         if not find_spec("torch"):
