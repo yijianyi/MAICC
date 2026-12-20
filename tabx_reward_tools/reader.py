@@ -13,6 +13,9 @@ from src.tabx_maicc.h5_records import H5Shard, file_digest, scan_h5_shard, verif
 
 LIMIT = 512
 IDLE_ACTION = 7
+END_ELIMINATION = 1
+END_TIMEOUT = 2
+END_MUTUAL_ELIMINATION = 3
 TEAMS = np.repeat(np.arange(2, dtype=np.int32), 10)
 TOLERANCE = 2e-6
 PHYSICS = Path(__file__).resolve().parents[1] / "TABX/src/tabx/physics/parameters/default.json"
@@ -219,6 +222,52 @@ def validate_executed_actions(actions, avail_actions, alive, present):
         raise ValueError(f"Illegal executed action: step={t}, agent={agent}, action={executed[t, agent]}")
 
 
+def _validate_outcome_rules(limit, timeout_rule):
+    if type(limit) is not int or not 0 < limit <= LIMIT:
+        raise ValueError(f"Invalid episode_limit={limit!r}")
+    if timeout_rule not in ("hp", "loss"):
+        raise ValueError(f"Missing or invalid timeout_rule={timeout_rule!r}")
+
+
+def validate_episode_outcome(*, length, limit, timeout_rule, hp, alive, present, ally_hp_ratio,
+                             enemy_hp_ratio, is_win, winner, end_reason, hit_time_limit):
+    """Validate the collector's post-action elimination and unrounded HP timeout rules."""
+    _validate_outcome_rules(limit, timeout_rule)
+    if not 0 < length <= limit:
+        raise ValueError(f"Invalid episode length={length}, limit={limit}")
+    if is_win not in (0, 1):
+        raise ValueError(f"Invalid is_win={is_win}")
+    if hit_time_limit not in (0, 1):
+        raise ValueError(f"Invalid hit_time_limit={hit_time_limit}")
+    if not np.isfinite([ally_hp_ratio, enemy_hp_ratio]).all():
+        raise ValueError("Non-finite terminal HP ratios")
+    reached_limit = length == limit
+    if bool(hit_time_limit) != reached_limit:
+        raise ValueError(f"hit_time_limit mismatch: length={length}, limit={limit}, actual={hit_time_limit}")
+
+    live = alive.astype(bool) & present[None, :] & (hp > 0)
+    ally_alive = live[:, :10].any(axis=1)
+    enemy_alive = live[:, 10:].any(axis=1)
+    early = np.flatnonzero(~ally_alive[1:-1] | ~enemy_alive[1:-1])
+    if len(early):
+        raise ValueError(f"Trajectory continues after elimination at step={early[0] + 1}")
+
+    # Elimination takes precedence even when the last action reaches the limit.
+    ally, enemy = ally_alive[-1], enemy_alive[-1]
+    if not ally and not enemy:
+        expected = (END_MUTUAL_ELIMINATION, 0, -1)
+    elif not ally or not enemy:
+        expected = (END_ELIMINATION, int(ally), 0 if ally else 1)
+    elif reached_limit:
+        won = timeout_rule == "hp" and ally_hp_ratio > enemy_hp_ratio
+        expected = (END_TIMEOUT, int(won), 0 if won else 1)
+    else:
+        raise ValueError("Episode ended with both teams alive before reaching the time limit")
+    actual = (end_reason, is_win, winner)
+    if actual != expected:
+        raise ValueError(f"Episode outcome mismatch: expected={expected}, actual={actual}")
+
+
 def read_episode(arrays, span, i, meta, slots, task):
     n = span.source_length
     frames = slice(span.frame_start, span.frame_start + n + 1)
@@ -229,14 +278,9 @@ def read_episode(arrays, span, i, meta, slots, task):
     actions = arrays["transitions"]["actions"][steps]
     old = arrays["transitions"]["reward"][steps, 0]
     terminated = arrays["transitions"]["terminated"][steps, 0]
-    if n > LIMIT or n > meta.get("episode_limit", LIMIT) or terminated[:-1].any() or terminated[-1] != 1:
-        raise ValueError("Invalid length or terminated flags")
+    if terminated[:-1].any() or terminated[-1] != 1:
+        raise ValueError("Invalid terminated flags")
     win, winner = int(ep["is_win"][i]), int(ep["winner"][i])
-    if winner not in (-1, 0, 1) or win != int(winner == 0):
-        raise ValueError("Invalid is_win/winner labels")
-    if "hit_time_limit" in ep and (ep["hit_time_limit"][i] not in (0, 1) or
-                                   (span.end_reason == 2 and not ep["hit_time_limit"][i])):
-        raise ValueError("Invalid hit_time_limit")
     for field, values in (("obs", obs), ("state", state), ("reward", old)):
         if not np.isfinite(values).all():
             raise ValueError(f"Non-finite {field}")
@@ -281,7 +325,12 @@ def read_episode(arrays, span, i, meta, slots, task):
     }
     if any(not np.isfinite(value) or value > TOLERANCE for value in errors.values()):
         raise ValueError(f"Old reward reconstruction failed: {errors}")
-    return Episode(span.seed, hp, alive, present, bool(win), winner, span.end_reason == 2, old, **errors)
+    validate_episode_outcome(
+        length=n, limit=meta["episode_limit"], timeout_rule=meta["timeout_rule"],
+        hp=hp, alive=alive, present=present, ally_hp_ratio=float(final[0]), enemy_hp_ratio=float(final[1]),
+        is_win=win, winner=winner, end_reason=span.end_reason, hit_time_limit=int(ep["hit_time_limit"][i]),
+    )
+    return Episode(span.seed, hp, alive, present, bool(win), winner, span.end_reason == END_TIMEOUT, old, **errors)
 
 
 def read_shard(source, tasks):
@@ -300,6 +349,10 @@ def read_shard(source, tasks):
                 raise ValueError(f"Manifest {key} differs from HDF5 in {shard.path}")
         if meta.get("label_source") != "executed_actions":
             raise ValueError(f"Expected executed_actions in {shard.path}")
+        try:
+            _validate_outcome_rules(meta.get("episode_limit"), meta.get("timeout_rule"))
+        except ValueError as error:
+            raise ValueError(f"{shard.path}: {error}") from error
         slots = np.asarray(meta["unit_slots"])
         if (slots.ndim != 1 or slots.dtype.kind not in "iu" or not np.isin(slots, np.arange(20)).all()
                 or not np.array_equal(np.unique(slots), slots)):
@@ -312,9 +365,10 @@ def read_shard(source, tasks):
             if name not in data:
                 raise ValueError(f"Missing {name} in {shard.path}")
         for field, dtype in (("return", "float64"), ("trajectory_hash", "S64"), ("is_win", "uint8"),
-                             ("winner", "int8"), ("ally_hp_ratio", "float32"), ("enemy_hp_ratio", "float32")):
-            ds = data[f"episodes/{field}"]
-            if ds.shape != (len(spans),) or ds.dtype != np.dtype(dtype):
+                             ("winner", "int8"), ("end_reason", "uint8"), ("hit_time_limit", "uint8"),
+                             ("ally_hp_ratio", "float32"), ("enemy_hp_ratio", "float32")):
+            ds = data.get(f"episodes/{field}")
+            if not isinstance(ds, h5py.Dataset) or ds.shape != (len(spans),) or ds.dtype != np.dtype(dtype):
                 raise ValueError(f"Invalid episodes/{field} in {shard.path}")
         arrays = {group: {key: ds[:] for key, ds in data[group].items()}
                   for group in ("episodes", "frames", "transitions")}
