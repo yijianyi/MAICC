@@ -125,6 +125,33 @@ Use `--encoder-checkpoint` with `--dt-updates` for offline DT training from a
 frozen encoder. Retrain CEM/DEM, rebuild the index and retrain DT after changing
 the training observations or model semantics.
 
+Use `--resume-em` to continue training CEM/DEM. Set `RUN` to the experiment root
+and `EM_CHECKPOINT` to the original `em/checkpoints/00078000.pt` file. This
+eight-GPU example completes the remaining 48,563 EM optimizer steps, opens or
+builds the index for the final encoder, runs retrieval preflight and starts
+DT from step zero. Omit `--dt-updates` to finish after EM.
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m src.tabx_maicc \
+  --config src/config/algs/MAICC_TABX_8GPU_ALIVE_V1.yaml \
+  --resume-em "$EM_CHECKPOINT" --em-updates 126563 --dt-updates 126563 \
+  --train-records "$RUN/data-split/train" --validation-records "$RUN/data-split/val" \
+  --index-root "$RUN/indices" --results "$RUN/train-resume-em-78000"
+```
+
+Each resume creates a new run directory and records the source checkpoint,
+stage and completed optimizer step in `run.json`. Both resume options restore
+the model, Adam, AMP scaler, observation scales, seed, labels and counters.
+Keep the original data splits, reward and training settings. The target for
+the resumed stage must exceed its saved step. You can override
+`microbatch_episodes`, `dt_microbatch_queries` and `validation_interval`.
+
+New checkpoints also save the sampler and each worker's Torch RNG state.
+For older checkpoints, rank 0 reconstructs sampling by replaying the draws
+for all attempted updates, including skipped ones. If per-rank RNG states
+are missing or the device type or world size changed, training logs a warning
+and uses seeded generators. Dropout may then differ from the original run.
+
 Resume a saved DT run on eight GPUs with four episodes per rank and a global
 batch of 32. Set `DT_CHECKPOINT` to a saved file under `dt/checkpoints` and
 `DT_UPDATES` to the total target optimizer step. Use the original data splits.

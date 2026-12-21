@@ -89,6 +89,31 @@ def checkpoint(model, optimizer, scaler, state, directory, metadata):
     return path
 
 
+def torch_rng_by_rank(device, world):
+    # Dropout uses a different generator on each DDP worker.
+    local = {"cpu": th.get_rng_state()}
+    if device.type == "cuda":
+        local["cuda"] = th.cuda.get_rng_state(device)
+    if world == 1:
+        return [local]
+    states = [None] * world
+    dist.all_gather_object(states, local)
+    return states
+
+
+def restore_torch_rng(resume, device, rank, world, logger):
+    states = resume.get("torch_rng_by_rank")
+    if not states or len(states) != world or ("cuda" in states[rank]) != (device.type == "cuda"):
+        if rank == 0:
+            logger.console_logger.warning(
+                "No matching per-rank Torch RNG state in checkpoint. Using seeded generators, "
+                "so dropout may differ from an uninterrupted run.")
+        return
+    th.set_rng_state(states[rank]["cpu"])
+    if device.type == "cuda":
+        th.cuda.set_rng_state(states[rank]["cuda"], device)
+
+
 def draw_update(train, rng, size, n_agents):
     task = rng.choice(sorted(train.by_task)).item()
     pool = train.by_task[task]
@@ -160,12 +185,19 @@ def run_training(model, train, validation, memory, config, stage, updates,
         optimizer.load_state_dict(resume["optimizer"])
         scaler.load_state_dict(resume["scaler"])
         state.update(resume["state"])
-        if rank == 0:
-            # Older checkpoints store the draw count. Replay only the sampling plans.
+        restore_torch_rng(resume, device, rank, world, logger)
+        if rank == 0 and "sampling" in resume:
+            sampling = resume["sampling"]
+            sampler.bit_generator.state = sampling["rng"]
+            task_draws.update(sampling["task_draws"])
+            task_duplicates.update(sampling["task_duplicates"])
+        elif rank == 0:
+            # Replay draws, including skipped attempts, without loading any episodes.
             for _ in range(state["attempted_updates"]):
                 task, sample, _ = draw_update(train, sampler, batch_size, model.n_agents)
                 task_draws[task] += len(sample)
                 task_duplicates[task] += len(sample) - len(set(sample))
+    first_attempt = state["attempted_updates"] + 1
     consecutive_skips = 0
     final_checkpoint = None
     while state["optimizer_step"] < updates:
@@ -305,7 +337,7 @@ def run_training(model, train, validation, memory, config, stage, updates,
                 for name in ("update_ms", "peak_allocated_bytes", "peak_reserved_bytes"):
                     if entry[name] is not None:
                         logger.log_stat(f"{stage}/rank_{i}/{name}", entry[name], step)
-            if state["attempted_updates"] == 1 or state["attempted_updates"] % 10 == 0:
+            if state["attempted_updates"] == first_attempt or state["attempted_updates"] % 10 == 0:
                 logger.console_logger.info("%s optimizer_step=%d/%d episodes=%d valid_transitions=%d",
                                            stage, step, updates, state["training_episodes"], state["valid_transitions"])
 
@@ -315,8 +347,14 @@ def run_training(model, train, validation, memory, config, stage, updates,
             continue
         evaluate_now = step % config["validation_interval"] == 0 or step == updates
         save_now = step % config["checkpoint_interval"] == 0 or evaluate_now
-        if rank == 0 and save_now:
-            final_checkpoint = checkpoint(model, optimizer, scaler, state, run_dir, metadata)
+        if not save_now:
+            continue
+        rng_states = torch_rng_by_rank(device, world)
+        if rank == 0:
+            sampling = dict(rng=sampler.bit_generator.state, task_draws=dict(task_draws),
+                            task_duplicates=dict(task_duplicates))
+            final_checkpoint = checkpoint(model, optimizer, scaler, state, run_dir,
+                                          dict(metadata, torch_rng_by_rank=rng_states, sampling=sampling))
             if evaluate_now:
                 metrics = (validate_em(model, validation, device) if stage == "em"
                            else validate_actions(model, validation, memory, config, device))
@@ -326,6 +364,6 @@ def run_training(model, train, validation, memory, config, stage, updates,
                           "index_version": metadata["index_version"]}
                 append_json(run_dir / "validation.jsonl", output)
                 model.train()
-        if world > 1 and save_now:
+        if world > 1:
             dist.barrier()
     return final_checkpoint

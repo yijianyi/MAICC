@@ -48,15 +48,18 @@ def arguments():
     parser.add_argument("--index-root", type=Path)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--em-updates", type=int, default=0)
-    parser.add_argument("--dt-updates", type=int, default=0)
-    parser.add_argument("--encoder-checkpoint", type=Path)
-    parser.add_argument("--resume-dt", type=Path, help="Resume a DT checkpoint up to the total --dt-updates")
-    parser.add_argument("--evaluate-checkpoint", type=Path)
+    parser.add_argument("--em-updates", type=int, default=0, help="Total target EM optimizer steps")
+    parser.add_argument("--dt-updates", type=int, default=0, help="Total target DT optimizer steps")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--encoder-checkpoint", type=Path, help="Start DT with a frozen EM checkpoint")
+    source.add_argument("--resume-em", type=Path,
+                        help="Continue EM to --em-updates, then optionally build the index and start DT")
+    source.add_argument("--resume-dt", type=Path, help="Resume a DT checkpoint up to the total --dt-updates")
+    source.add_argument("--evaluate-checkpoint", type=Path)
     parser.add_argument("--tensorboard", action="store_true")
     args = parser.parse_args()
     if args.evaluate_checkpoint:
-        if args.em_updates or args.dt_updates or args.encoder_checkpoint or args.resume_dt:
+        if args.em_updates or args.dt_updates:
             parser.error("--evaluate-checkpoint is an evaluation-only run")
         if not (args.task_bank and args.eval_protocol):
             parser.error("Evaluation requires --task-bank and --eval-protocol")
@@ -67,8 +70,10 @@ def arguments():
     else:
         if min(args.em_updates, args.dt_updates) < 0 or (args.seed is not None and args.seed < 0):
             parser.error("Training requires nonnegative update budgets and seed")
-        if args.seed is None and not args.resume_dt:
-            parser.error("Training requires --seed without --resume-dt")
+        if args.seed is None and not (args.resume_em or args.resume_dt):
+            parser.error("Training requires --seed unless resuming EM or DT")
+        if args.resume_em and not args.em_updates:
+            parser.error("--resume-em requires --em-updates with the total target step")
         if not (args.em_updates or args.dt_updates):
             parser.error("Training requires --em-updates or --dt-updates")
         if not args.validation_records:
@@ -79,8 +84,8 @@ def arguments():
             parser.error("DT needs --em-updates, --encoder-checkpoint or --resume-dt")
         if args.encoder_checkpoint and (args.em_updates or not args.dt_updates):
             parser.error("--encoder-checkpoint initializes a DT-only training run")
-        if args.resume_dt and (args.em_updates or args.encoder_checkpoint or not args.dt_updates):
-            parser.error("--resume-dt requires --dt-updates and excludes --em-updates and --encoder-checkpoint")
+        if args.resume_dt and (args.em_updates or not args.dt_updates):
+            parser.error("--resume-dt requires --dt-updates and excludes --em-updates")
     return args
 
 
@@ -246,38 +251,54 @@ def training_records(args, limit, labels, rank, world, *, config=None):
     return train, validation
 
 
+def resume_settings(checkpoint, stage, target, overrides, seed, action_labels):
+    flag = f"--resume-{stage}"
+    required = {"action_labels", "schema", "train_version", "validation_version"}
+    mappings = ("model", "optimizer", "scaler", "state", "config")
+    if (not isinstance(checkpoint, dict) or checkpoint.get("semantics_version") != 2
+            or checkpoint.get("stage") != stage or not required <= checkpoint.keys()
+            or any(not isinstance(checkpoint.get(key), dict) for key in mappings)
+            or not checkpoint["optimizer"].get("state") or not checkpoint["optimizer"].get("param_groups")):
+        raise ValueError(f"{flag} requires a complete {stage.upper()} training checkpoint with optimizer, scaler and state")
+    if stage == "dt" and not checkpoint.get("index_version"):
+        raise ValueError("--resume-dt requires a saved DEM index version")
+    if stage == "em" and checkpoint.get("index_version") is not None:
+        raise ValueError("--resume-em requires an EM checkpoint without a DEM index")
+
+    state = checkpoint["state"]
+    step, attempts = state.get("optimizer_step"), state.get("attempted_updates")
+    if type(step) is not int or type(attempts) is not int or not 0 < step <= attempts:
+        raise ValueError(f"{flag} requires valid optimizer_step and attempted_updates counters")
+    if target <= step:
+        raise ValueError(f"--{stage}-updates must exceed the checkpoint's completed step {step}")
+    labels, saved = checkpoint["action_labels"], checkpoint["config"]
+    if seed not in (None, saved["seed"]) or action_labels not in (None, labels):
+        raise ValueError(f"{flag} requires the checkpoint's seed and action labels")
+    adjustable = {"microbatch_episodes", "dt_microbatch_queries", "validation_interval"}
+    changed = sorted(key for key, value in overrides.items()
+                     if key not in adjustable and (key not in saved or value != saved[key]))
+    if changed:
+        raise ValueError(f"{flag} cannot change these settings: {', '.join(changed)}")
+    return saved | overrides, labels, step
+
+
 def train_offline(args, device, rank, world):
     config_path = args.config or DEFAULT_CONFIG
     overrides = yaml.safe_load(args.config.read_text()) if args.config else {}
-    resume = load_checkpoint(args.resume_dt) if args.resume_dt else None
+    em_path = getattr(args, "resume_em", None)
+    resume_path = em_path or args.resume_dt
+    resume = None
     start_step = 0
-    if resume is None:
+    if resume_path is None:
         config = yaml.safe_load(DEFAULT_CONFIG.read_text()) | overrides
         config["seed"] = args.seed
         labels = args.action_labels or "behavior"
     else:
-        if (resume.get("semantics_version") != 2 or resume.get("stage") != "dt"
-                or not resume.get("index_version") or not {"optimizer", "scaler"} <= resume.keys()):
-            raise ValueError("--resume-dt requires a DT training checkpoint with optimizer, scaler and DEM index state")
-        start_step = resume["state"]["optimizer_step"]
-        if args.dt_updates <= start_step:
-            raise ValueError(f"--dt-updates must exceed the checkpoint's completed step {start_step}")
-        labels = resume["action_labels"]
-        saved_config = resume["config"]
-        if args.seed not in (None, saved_config["seed"]) or args.action_labels not in (None, labels):
-            raise ValueError("DT resume requires the checkpoint's seed and action labels")
-        changed = sorted(
-            key for key, value in overrides.items()
-            if key not in (
-                "microbatch_episodes",
-                "dt_microbatch_queries",
-                "validation_interval",
-            )
-            and (key not in saved_config or value != saved_config[key])
-        )
-        if changed:
-            raise ValueError(f"DT resume cannot change these settings: {', '.join(changed)}")
-        config = saved_config | overrides
+        resume = load_checkpoint(resume_path)
+        resume_stage = "em" if em_path else "dt"
+        target = args.em_updates if em_path else args.dt_updates
+        config, labels, start_step = resume_settings(
+            resume, resume_stage, target, overrides, args.seed, args.action_labels)
     positive = ("n_embd", "n_layer", "n_head", "hidden_dim", "episode_limit", "batch_episodes",
                 "microbatch_episodes", "index_batch_episodes", "validation_interval", "checkpoint_interval",
                 "profile_interval", "k", "n_candidates", "lr", "retrieval_preflight_episodes")
@@ -311,8 +332,9 @@ def train_offline(args, device, rank, world):
             raise ValueError("Encoder observation scales do not match the training records")
     else:
         check_model(resume, train.schema, config)
-        if resume["train_version"] != train.version or resume["validation_version"] != validation.version:
-            raise ValueError("DT resume requires the checkpoint's training and validation records")
+        if (resume["train_version"] != train.version or resume["validation_version"] != validation.version
+                or (em_path and resume.get("encoder_data_version") != train.encoder_version)):
+            raise ValueError(f"--resume-{resume_stage} requires the checkpoint's training and validation records")
     train.observation_scale = validation.observation_scale = config["observation_scaling"]
     model = TABXAgent(config, train.schema).to(device)
     if resume is not None:
@@ -332,8 +354,9 @@ def train_offline(args, device, rank, world):
     run = {**metadata, "mode": "train", "arguments": vars(args), "world_size": world, "command": sys.argv}
     if rank == 0:
         if resume is not None:
-            run.update(resume_checkpoint=str(args.resume_dt.resolve()), resumed_optimizer_step=start_step)
-            logger.console_logger.info("Resuming DT at optimizer_step=%d/%d", start_step, args.dt_updates)
+            run.update(resume_checkpoint=str(resume_path.resolve()), resume_stage=resume_stage,
+                       resumed_optimizer_step=start_step)
+            logger.console_logger.info("Resuming %s at optimizer_step=%d/%d", resume_stage.upper(), start_step, target)
         for kind, split in (("train", train), ("validation", validation)):
             for bucket, counts in split.metadata["buckets"].items():
                 for counter, value in counts.items():
@@ -344,7 +367,11 @@ def train_offline(args, device, rank, world):
     em_checkpoint = None
     if args.em_updates:
         em_checkpoint = run_training(model, train, validation, None, config, "em", args.em_updates,
-                                     run_dir / "em", logger, device, rank, world, dict(metadata, stage="em"))
+                                     run_dir / "em", logger, device, rank, world, dict(metadata, stage="em"),
+                                     resume=resume)
+        # Only the trained model crosses the EM/DT boundary. DT needs a fresh
+        # optimizer, sampling stream, retrieval preflight and index provenance.
+        resume, start_step = None, 0
     if not args.dt_updates:
         if rank == 0:
             logger.jsonl.close()
