@@ -104,6 +104,8 @@ class TaskSlot:
             "online_eligible",
         ):
             stats.setdefault(key, 0)
+        if "attack_opportunity" in stats:
+            stats["attack_metrics_version"] = 2
         row = dict(
             checkpoint=str(checkpoint),
             optimizer_step=step,

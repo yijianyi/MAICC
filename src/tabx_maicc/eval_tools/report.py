@@ -7,6 +7,7 @@ from statistics import mean
 
 from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec
 
+from .fields import ATTACK_COUNTS
 from .protocol import read
 
 
@@ -47,6 +48,35 @@ def stages(rows):
                 yield kind, a, b, selected
 
 
+def attack_summary(rows):
+    covered = 0
+    for row in rows:
+        if not all(row.get(k) is not None for k in ATTACK_COUNTS):
+            if row.get("attack_metrics_version") == 2:
+                raise ValueError("Missing attack counts")
+            continue
+        target, ready, chance, blocked, chosen = (row[k] for k in ATTACK_COUNTS)
+        if (
+            any(type(row[k]) is not int or row[k] < 0 for k in ATTACK_COUNTS)
+            or target != chance + blocked
+            or not chosen <= chance <= ready
+            or row.get("attackable", target) != target
+        ):
+            raise ValueError("Inconsistent attack counts")
+        covered += 1
+    result = {
+        key: sum(r[key] for r in rows) if all(r.get(key) is not None for r in rows) else None
+        for key in (*ATTACK_COUNTS, "attackable")
+    }
+    result["attack_covered_episodes"] = covered
+    result["attack_select_rate"] = (
+        result["attack_when_available"] / result["attack_opportunity"]
+        if covered == len(rows) and result["attack_opportunity"]
+        else None
+    )
+    return result
+
+
 def stage_reports(out, groups):
     combat, retrieval = [], []
     for task, episodes in groups.items():
@@ -64,7 +94,7 @@ def stage_reports(out, groups):
                 "wins": total("win"),
                 "win_rate": total("win") / len(rows),
             }
-            stats = base.copy()
+            stats = base | attack_summary(rows)
             for k in (
                 "return",
                 "episode_length",
@@ -77,8 +107,6 @@ def stage_reports(out, groups):
                 stats["mean_" + k] = mean(r[k] for r in rows) if all(k in r for r in rows) else None
             for k in (
                 "queries",
-                "attackable",
-                "attack_when_available",
                 "misses",
                 "heals",
                 "heal_attempts",

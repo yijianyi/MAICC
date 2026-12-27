@@ -313,3 +313,39 @@ def test_required_step_fields(tmp_path):
 
     with pytest.raises(ValueError, match="t=0.*rng/step_key"):
         write_episode(tmp_path / "trace.h5", {}, [], [{}], [], {}, tmp_path / "contexts.h5")
+
+
+def test_attack_opportunities():
+    from src.tabx_maicc.eval_tools.fields import attack_masks
+    from src.tabx_maicc.eval_tools.report import attack_summary
+
+    targets = np.ones((7, 20), bool)
+    targets[:, :10] = False
+    targets[0] = False
+    legal = np.ones((7, 8), bool)
+    legal[1, 4] = False
+    masks = attack_masks([1, 1, 1, 1, 1, 0, 0], [0, 0, 0, 0, 1, 0, 0], targets, legal, [4, 0, 0, 4, 4, 4, 4])
+    assert {k: int(v.sum()) for k, v in masks.items()} == {
+        "attack_ready": 3,
+        "target_in_range": 3,
+        "attack_cooldown_blocked": 1,
+        "attack_opportunity": 2,
+        "attack_when_available": 1,
+    }
+
+    def row(n, blocked, chosen):
+        return {
+            "target_in_range": n + blocked,
+            "attackable": n + blocked,
+            "attack_ready": n,
+            "attack_opportunity": n,
+            "attack_cooldown_blocked": blocked,
+            "attack_when_available": chosen,
+        }
+
+    assert attack_summary([row(12, 116, 12), row(3, 0, 0)])["attack_select_rate"] == 0.8
+    assert attack_summary([row(0, 1, 0)])["attack_select_rate"] is None
+    old = attack_summary([row(12, 0, 9), {"attackable": 3, "attack_when_available": 1}])
+    assert old["attack_select_rate"] is None and old["attack_covered_episodes"] == 1
+    with pytest.raises(ValueError):
+        attack_summary([row(1, 0, 2)])

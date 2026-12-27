@@ -3,7 +3,7 @@
 import numpy as np
 
 from ..data import preprocess_obs
-from .fields import ACTIONS, OTHER, OWN, SCHEMA, ZONE
+from .fields import ACTIONS, OTHER, OWN, SCHEMA, ZONE, attack_masks
 from .inference import scatter
 
 
@@ -158,9 +158,18 @@ def after_step(s, done, timeout):
     attack = (s.actual == 4) & active(old)
     healing = unit(old, "attack_type") == 1
     possible = old["attackable"].any(1) & active(old)
+    ally = slice(0, len(e.allies))
+    masks = attack_masks(
+        active(old)[ally],
+        unit(old, "attack_type")[ally],
+        old["attackable"][ally, :],
+        s.available,
+        s.actual[ally],
+    )
+    for name, mask in masks.items():
+        s.stats[name] += int(mask.sum())
+    s.stats["attackable"] += int(masks["target_in_range"].sum())
     for name, mask in {
-        "attackable": possible & ~healing,
-        "attack_when_available": attack & possible & ~healing,
         "misses": attack & ~hit & ~healing,
         "heal_attempts": attack & healing,
         "heal_misses": attack & healing & ~hit,
