@@ -9,6 +9,7 @@ from uuid import uuid4
 import numpy as np
 
 from ..metrics import Metrics, append_json
+from .fields import fill_value
 from .options import selected
 from .replay import verify
 from .trace import SCHEMA, metadata
@@ -28,7 +29,7 @@ def columns(group, rows):
     templates = {k: v for row in rows for k, v in row.items()}
     for key, sample in templates.items():
         sample = np.asarray(sample)
-        default = np.full_like(sample, {"b": False, "f": np.nan}.get(sample.dtype.kind, -1))
+        default = np.full_like(sample, fill_value(sample.dtype))
         data = np.stack([r.get(key, default) for r in rows])
         group.create_dataset(
             key, data=data, chunks=(min(32, len(rows)), *data.shape[1:]), compression="lzf", shuffle=True
@@ -39,6 +40,17 @@ def write_episode(path, meta, frames, steps, events, contexts, shard):
     import h5py
 
     start = perf_counter()
+    required = {
+        "rng/step_key",
+        "rng/enemy_keys",
+        "decisions/actions",
+        "decisions/active",
+        "retrieval/query/valid",
+        "transitions/reward",
+    }
+    for t, row in enumerate(steps):
+        if missing := required - row.keys():
+            raise ValueError(f"t={t} missing {sorted(missing)}")
     path.parent.mkdir(parents=True, exist_ok=True)
     shard.parent.mkdir(parents=True, exist_ok=True)
     previous = shard.stat().st_size if shard.exists() else 0

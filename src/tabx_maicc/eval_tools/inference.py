@@ -6,12 +6,13 @@ import torch as th
 from ..data import BUCKETS
 from ..evaluate import policy_details
 from ..memory import Query, decision_batch
+from .fields import fill_value
 
 
 def scatter(data, key, idx, values, n=10):
     values = np.asarray(values)
     if key not in data:
-        fill = False if values.dtype.kind == "b" else np.nan if values.dtype.kind == "f" else -1
+        fill = fill_value(values.dtype)
         data[key] = np.full((n, *values.shape[1:]), fill, dtype=values.dtype)
     data[key][idx] = values
 
@@ -95,7 +96,7 @@ class Observer:
                         np.pad(
                             arr,
                             (0, size - len(arr)),
-                            constant_values={"b": False, "f": np.nan}.get(arr.dtype.kind, -1),
+                            constant_values=fill_value(arr.dtype),
                         )
                     ],
                 )

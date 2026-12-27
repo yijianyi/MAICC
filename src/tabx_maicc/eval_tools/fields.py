@@ -18,3 +18,13 @@ OWN = [
 ]
 OTHER = OWN[:2] + ["relative_x", "relative_y"] + OWN[4:13] + ["ally", "attackable", "speed"]
 ZONE = ["type", "relative_x", "relative_y", "axis_x", "axis_y", "effect"]
+
+
+def fill_value(dtype):
+    import numpy as np
+
+    kind = np.dtype(dtype).kind
+    defaults = {"b": False, "f": np.nan, "i": -1, "u": 0}
+    if kind not in defaults:
+        raise TypeError(f"Unsupported trace dtype {dtype}")
+    return defaults[kind]

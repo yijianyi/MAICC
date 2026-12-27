@@ -283,3 +283,33 @@ def test_named_index_and_structure(tmp_path):
     np.save(dest / "offsets.npy", np.arange(1, 5))
     with pytest.raises(ValueError, match="offsets"):
         reader.open()
+
+
+@pytest.mark.parametrize("dtype", ["bool", "float32", "float64", "int32", "int64", "uint8", "uint32", "uint64"])
+def test_trace_fill(tmp_path, dtype):
+    from src.tabx_maicc.eval_tools.inference import scatter
+    from src.tabx_maicc.eval_tools.writer import columns
+
+    data = {}
+    dt = np.dtype(dtype)
+    fill = {"b": False, "u": 0, "i": -1, "f": np.nan}[dt.kind]
+    value = np.iinfo(dt).max if dt.kind == "u" else 1
+    values = np.array([[value, 0]], dt)
+    scatter(data, "optional", [2], values)
+    assert data["optional"].dtype == dt
+    np.testing.assert_array_equal(data["optional"][2], values[0])
+    np.testing.assert_array_equal(data["optional"][0], np.full(2, fill, dt))
+    if dtype == "uint8":
+        np.testing.assert_array_equal(np.unpackbits(data["optional"][2]), [1] * 8 + [0] * 8)
+    with h5py.File(tmp_path / "test.h5", "w") as h:
+        columns(h, [dict(data, required=values), {"required": values}])
+        assert h["optional"].dtype == h["required"].dtype == dt
+        np.testing.assert_array_equal(h["optional"][1], np.full((10, 2), fill, dt))
+        np.testing.assert_array_equal(h["required"][:], np.stack([values, values]))
+
+
+def test_required_step_fields(tmp_path):
+    from src.tabx_maicc.eval_tools.writer import write_episode
+
+    with pytest.raises(ValueError, match="t=0.*rng/step_key"):
+        write_episode(tmp_path / "trace.h5", {}, [], [{}], [], {}, tmp_path / "contexts.h5")
