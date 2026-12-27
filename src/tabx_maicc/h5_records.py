@@ -185,7 +185,7 @@ def validate_positive_reward_values(*, path, rewards, terminated, offsets, seeds
             raise ValueError(f"{prefix}: Completion disagrees with episodes/is_win")
 
 
-def scan_h5_shard(shard, limit):
+def scan_h5_shard(shard, limit, *, check_metadata=check_reward_metadata):
     """Yield episode offsets and active ally masks. Only legacy records may be capped."""
     import h5py
 
@@ -200,7 +200,7 @@ def scan_h5_shard(shard, limit):
                 any(field in metadata and str(metadata[field]) != str(shard.metadata[field])
                     for field in ("task_id", "tier", "checkpoint_hash"))):
             raise ValueError(f"HDF5 collection identity does not match its manifest: {path}")
-        reward_mode = check_reward_metadata(shard, metadata)
+        reward_mode = check_metadata(shard, metadata)
 
         def dataset(name, shape, dtype):
             value = data.get(name)
@@ -220,7 +220,10 @@ def scan_h5_shard(shard, limit):
                 or not np.array_equal(np.diff(steps), lengths)):
             raise ValueError(f"Invalid HDF5 frame/step offsets in {path}")
 
-        seeds = dataset("episodes/seed", (n,), "int64")[:]
+        seed_type = "int64"
+        if check_metadata is not check_reward_metadata and data["episodes/seed"].dtype == np.dtype("uint32"):
+            seed_type = "uint32"
+        seeds = dataset("episodes/seed", (n,), seed_type)[:]
         if reward_mode == POSITIVE_ALIVE:
             capped = np.flatnonzero(lengths > limit)
             if capped.size:

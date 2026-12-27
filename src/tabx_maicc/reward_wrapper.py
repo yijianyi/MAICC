@@ -35,13 +35,14 @@ class TABXPositiveAliveWrapper:
 
     def step(self, key, env_state, actions):
         previous = env_state["positive_alive"]
-        obs, native, _, dones, info = self.env.step(key, _native(env_state), actions)
+        obs, native, native_rewards, dones, info = self.env.step(key, _native(env_state), actions)
         hp, alive, present, _ = extract_status(native, self.unit_keys)
         nxt, rewards, stats = reward_step(previous, hp, alive, dones["__all__"], info["is_win"])
         finite = jnp.all(~present | (jnp.isfinite(previous.hp0) & jnp.isfinite(hp)))
         valid = finite & jnp.all(previous.mask.any(axis=1)) & jnp.isfinite(rewards).all()
         return (obs, {**native, "positive_alive": nxt}, rewards, dones,
-                {**info, **stats, "reward_inputs_valid": valid})
+                {**info, **stats, "reward_inputs_valid": valid, "native_reward": native_rewards,
+                 "native_done_reward": info.get("done_reward", jnp.zeros_like(native_rewards))})
 
     def get_avail_actions(self, env_state):
         return self.env.get_avail_actions(_native(env_state))

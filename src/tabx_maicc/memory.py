@@ -49,7 +49,7 @@ class Memory:
         _, post = trajectory_features(rewards, terminated, maximum)
         if online_query:
             post[..., 2] = (maximum - rewards.cumsum(-1)) < 0.01
-            post[:, -1] = 0
+            post[th.arange(len(episodes), device=self.device), [ep.length - 1 for ep in episodes]] = 0
         n_agents = obs.shape[2]
         keys, individual = model.encode(obs.transpose(1, 2).flatten(0, 1),
                                         actions.transpose(1, 2).flatten(0, 1),
@@ -136,7 +136,7 @@ class Memory:
         scores = (individual[0, :-1] * episode.alive[:-1]).sum(axis=0)
         self.online.append((episode, keys[0], scores))
 
-    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None):
+    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None, observer=None):
         k = self.config["k"]
         exclude_self = self.config.get("exclude_query_episode") if exclude_self is None else exclude_self
         all_contexts = []
@@ -150,8 +150,9 @@ class Memory:
                 on_ids = [i for i, (ep, _, _) in enumerate(self.online)
                           if t < ep.length and ep.alive[t, query.agent]]
                 probability_offline = 0.01 ** min(1, len(self.online) / max(1, online_limit))
-                online = (online_limit > 0 and len(self.online) >= k and on_ids
-                          and rng.random() >= probability_offline)
+                can_sample = online_limit > 0 and len(self.online) >= k and bool(on_ids)
+                draw = rng.random() if can_sample else None
+                online = can_sample and draw >= probability_offline
                 if online:
                     keys = [self.online[i][1][t, query.agent] for i in on_ids]
                     index = self._index(keys)
@@ -183,6 +184,13 @@ class Memory:
                             score += self.config["individual_return_weight"] * (
                                 individuals[ids] * query.trajectory.obs.shape[1] - self.config["min_return"]) / span
                     hits = np.argsort(-score)[:k]
+            if observer is not None:
+                candidates = None
+                if index.ntotal:
+                    candidates = (sources[ids], similarities, available, score,
+                                  individuals[ids] if online else None)
+                observer(query, embeddings[len(all_contexts)], online, len(self.online), probability_offline,
+                         draw, eligible, candidates, hits)
             metrics.add(prefix + "queries", 1)
             metrics.add(prefix + "valid_candidates", eligible, 1)
             metrics.add(prefix + "offline_candidates", self.offsets[t + 1] - self.offsets[t], 1)
@@ -206,6 +214,10 @@ class Memory:
                 self_hits += same_episode
                 target_hits += same_episode and agent == query.agent
                 ep = self.online[source][0] if online else self.load_offline(source)
+                if observer is not None:
+                    if t >= ep.length or agent >= ep.alive.shape[1] or not ep.alive[t, agent]:
+                        raise ValueError(f"Invalid source {source}, agent {agent} in {self.path} at t={t}")
+                    observer.context(online, source, agent, ep)
                 entries.append((ep, agent))
             metrics.add(prefix + "distinct_original_episodes", len(original_episodes), 1)
             if query.source >= 0:

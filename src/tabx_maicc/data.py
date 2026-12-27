@@ -69,16 +69,7 @@ class Trajectory:
 
 class Records:
     def __init__(self, roots, episode_limit, action_labels, *, schema=None, verified_h5=None):
-        self.episodes = []
-        self.episode_keys = set()
-        self.records = {}
-        self.counts = Counter()
-        self.transitions = np.zeros(4, dtype=np.int64)
-        self.actions = np.zeros(4, dtype=np.int64)
-        self.steps = np.zeros(episode_limit, dtype=np.int64)
-        self.teacher = action_labels == "reference"
-        self.observation_scale = None
-        self.schema = schema
+        self._initialize(episode_limit, action_labels, schema)
         inputs = sorted({Path(path).resolve() for path in roots})
         shards = discover_h5_inputs(inputs)
         if shards and self.teacher:
@@ -96,6 +87,30 @@ class Records:
         verified_h5 = verified_h5 or {}
         for path in sorted(shards):
             self._read_h5_shard(shards[path], episode_limit, verified_h5.get(path))
+        self.finalize_episode_order(roots)
+        version_data = {**self.metadata, "episode_limit": episode_limit,
+                        "records": {key: {k: v for k, v in record.items() if k != "path"}
+                                    for key, record in self.records.items()}}
+        self.version = digest(version_data)
+        self.encoder_version = digest({**version_data, "records": {
+            key: {**record, "files": {k: v for k, v in record["files"].items() if k != "actions_reference"}}
+            for key, record in version_data["records"].items()}})
+        # Scanning a large split should leave no cached file descriptors behind.
+        array.cache_clear()
+
+    def _initialize(self, episode_limit, action_labels, schema):
+        self.episodes = []
+        self.episode_keys = set()
+        self.records = {}
+        self.counts = Counter()
+        self.transitions = np.zeros(4, dtype=np.int64)
+        self.actions = np.zeros(4, dtype=np.int64)
+        self.steps = np.zeros(episode_limit, dtype=np.int64)
+        self.teacher = action_labels == "reference"
+        self.observation_scale = None
+        self.schema = schema
+
+    def finalize_episode_order(self, roots):
         self.episodes.sort(key=lambda episode: episode.key)
         if not self.episodes:
             raise ValueError(f"No complete TABX episodes in {roots}")
@@ -112,15 +127,6 @@ class Records:
                 for i, name in enumerate(BUCKETS)
             },
         }
-        version_data = {**self.metadata, "episode_limit": episode_limit,
-                        "records": {key: {k: v for k, v in record.items() if k != "path"}
-                                    for key, record in self.records.items()}}
-        self.version = digest(version_data)
-        self.encoder_version = digest({**version_data, "records": {
-            key: {**record, "files": {k: v for k, v in record["files"].items() if k != "actions_reference"}}
-            for key, record in version_data["records"].items()}})
-        # Scanning a large split should leave no cached file descriptors behind.
-        array.cache_clear()
 
     def _check_schema(self, path, shape):
         if self.schema is not None and self.schema != shape:
@@ -172,7 +178,7 @@ class Records:
         if identity["mode"] != LEGACY:
             self.bank_hashes.add(shard.metadata.get("bank_hash"))
 
-    def _read_record(self, path, limit):
+    def _read_record(self, path, limit, *, versioned=True):
         meta = json.loads((path / "meta.json").read_text())
         task = str(meta["task_id"])
         key = f"{task}/record-{meta['record_id']}/seed-{meta.get('seed')}"
@@ -188,7 +194,7 @@ class Records:
             "path": str(path),
             "schema": shape,
             "physics": meta.get("physics"),
-            "metadata_sha256": digest(meta),
+            **({"metadata_sha256": digest(meta)} if versioned else {}),
             "seed": meta.get("seed"),
             "files": {name: [file.stat().st_size, file.stat().st_mtime_ns] for name, file in files.items()},
         }

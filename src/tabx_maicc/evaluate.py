@@ -1,7 +1,6 @@
 """Evaluate a full MAICC team against the pinned TABX Medium policy."""
 
 from collections import defaultdict
-from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -9,12 +8,9 @@ import subprocess
 import numpy as np
 import torch as th
 
-from src.components.epsilon_schedules import DecayThenFlatSchedule
 from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec
 
-from .data import BUCKETS, Trajectory, observation_layout, preprocess_obs
-from .memory import Query, decision_batch
-from .metrics import Latency, Metrics, append_json
+from .data import observation_layout, preprocess_obs
 from .tabx_tasks import load_task_params
 
 
@@ -108,6 +104,7 @@ class TABXRollout:
     def reset(self, task, seed):
         self.last_combat_stats = None
         self.key, key = self.jax.random.split(self.jax.random.key(seed))
+        self.reset_key = key
         self.obs, self.state = self.reset_fn(key, self.params[task])
         self.targets = {unit: self.empty_target() for unit in self.env.unit_keys}
 
@@ -119,6 +116,7 @@ class TABXRollout:
         obs = np.stack([np.asarray(self.obs[unit], dtype=np.float32) for unit in self.allies])
         preprocess_obs(obs, self.scaling)
         avail = self.avail_fn(self.state)
+        self.avail = avail
         can_act = np.stack([np.asarray(avail[unit], dtype=bool) for unit in self.allies])
         alive = np.array([self.is_active(unit) for unit in self.allies])
         return obs, can_act, alive
@@ -126,6 +124,8 @@ class TABXRollout:
     def actions(self, controlled):
         self.key, key = self.jax.random.split(self.key)
         keys = self.jax.random.split(key, len(self.env.unit_keys))
+        self.enemy_keys = keys[len(self.allies):]
+        self.old_targets = self.targets.copy()
         selected = {unit: self.jnp.asarray(controlled[unit], dtype=self.jnp.int32) for unit in self.allies}
         for unit, key in zip(self.enemies, keys[len(self.allies):]):
             action = self.idle
@@ -138,8 +138,12 @@ class TABXRollout:
 
     def step(self, actions):
         self.key, key = self.jax.random.split(self.key)
-        self.obs, self.state, rewards, dones, info = self.jax.block_until_ready(
-            self.step_fn(key, self.state, actions))
+        self.step_key = key
+        return self.accept_step(self.jax.block_until_ready(self.step_fn(key, self.state, actions)))
+
+    def accept_step(self, result):
+        self.obs, self.state, rewards, dones, info = result
+        self.transition = rewards, dones, info
         timeout = bool(np.asarray(info["truncation"]).reshape(-1)[0])
         done = bool(np.asarray(dones["__all__"]))
         win = bool(np.asarray(info["is_win"]).reshape(-1)[0])
@@ -186,109 +190,47 @@ def load_protocol(path):
     return protocol
 
 
-def soft_policy_actions(logits, legal, epsilon, draws):
+def policy_details(logits, legal, epsilon, draws):
+    if not legal.any(axis=1).all():
+        raise ValueError("Active unit without legal actions")
     masked = logits.masked_fill(~th.as_tensor(legal, device=logits.device), -th.inf)
     probs = masked.softmax(-1).cpu().numpy()
+    if not np.isfinite(probs).all():
+        raise ValueError("Non-finite action probabilities")
     cdf = probs.cumsum(axis=1)
     cdf[:, -1] = 1
     sampled = (cdf <= draws[1, :, None]).sum(axis=1)
     # Select the actual legal action if rounding put the inverse CDF on trailing zero mass.
     legal_last = (legal * np.arange(legal.shape[1])).max(axis=1)
     sampled = np.minimum(sampled, legal_last)
-    return np.where(draws[0] < epsilon, sampled, masked.argmax(-1).cpu().numpy())
+    greedy = masked.argmax(-1).cpu().numpy()
+    branch = draws[0] < epsilon
+    chosen = np.where(branch, sampled, greedy)
+    behavior = epsilon * probs + (1 - epsilon) * np.eye(probs.shape[1])[greedy]
+    idx = np.arange(len(chosen))
+    top = np.sort(probs, axis=1)
+    return dict(logits=logits.cpu().numpy(), masked_logits=masked.cpu().numpy(), legal=legal,
+                model_probs=probs, behavior_probs=behavior, greedy=greedy, sampled=sampled,
+                branch=branch.astype(int), action=chosen, u_branch=draws[0], u_cdf=draws[1],
+                epsilon=np.full(len(chosen), epsilon), selected_model_prob=probs[idx, chosen],
+                selected_behavior_prob=behavior[idx, chosen], margin=top[:, -1] - top[:, -2],
+                entropy=-(probs * np.log(np.maximum(probs, np.finfo(probs.dtype).tiny))).sum(axis=1))
 
 
-@th.inference_mode()
+def soft_policy_actions(logits, legal, epsilon, draws):
+    return policy_details(logits, legal, epsilon, draws)["action"]
+
+
 def rollouts(model, memory, config, env, protocol, device, checkpoint, step, directory):
-    model.eval()
-    latency, retrieval = Latency(device), Metrics()
-    rows = []
-    limit = config["episode_limit"]
-    mode = config.get("tabx_reward_mode", LEGACY)
-    if mode != getattr(env, "reward_mode", LEGACY):
-        raise ValueError("Rollout reward mode does not match checkpoint configuration")
-    schedule = DecayThenFlatSchedule(1, 0.001, 1, decay="exp")
-    for case in protocol["tasks"]:
-        memory.online.clear()
-        task, seeds = case["task"], case["seeds"]
-        for number, seed in enumerate(seeds, 1):
-            rng = np.random.default_rng(np.random.SeedSequence([seed, 0]))
-            action_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
-            epsilon = float(schedule.eval((number - 1) / len(seeds)))
-            episode_retrieval = Metrics()
-            env.reset(task, seed)
-            observations, action_history, rewards, terminal, alive_history = [], [], [], [], []
-            for t in range(limit):
-                prefix = BUCKETS[t // 128]
-                latency.bucket = prefix
-                draws = action_rng.random((2, len(env.allies)))
-                with latency.measure("environment_observation"):
-                    obs, available, alive = env.observe()
-                observations.append(obs)
-                alive_history.append(alive)
-                action_history.append(np.zeros(len(alive), dtype=np.int64))
-                rewards.append(0.0)
-                terminal.append(False)
-                ep = Trajectory(np.asarray(observations), np.asarray(action_history), np.asarray(rewards, dtype=np.float32),
-                                np.asarray(terminal), np.asarray(alive_history))
-                controlled = {unit: env.idle for unit in env.allies}
-                agents = np.flatnonzero(alive)
-                if agents.size:
-                    queries = [Query(ep, int(i), t) for i in agents]
-                    with latency.measure("dem_encode", cuda=True):
-                        keys, _ = memory.encode_episodes(model, [ep], online_query=True)
-                    contexts = memory.retrieve(queries, keys[0, t, agents], episode_retrieval,
-                                               online_limit=len(seeds), rng=rng, latency=latency)
-                    with latency.measure("dt_inference", cuda=True):
-                        inputs, tokens, valid = decision_batch(queries, contexts, config, device, evaluation=True)
-                        logits = model("dt", *inputs)
-                        actions = soft_policy_actions(logits, available[agents], epsilon, draws[:, agents])
-                    retrieval.add(prefix + "/dem_input_tokens", len(alive) * (t + 1) * 3)
-                    retrieval.add(prefix + "/dem_valid_tokens", ep.alive.sum() * 3)
-                    retrieval.add(prefix + "/dt_input_tokens", tokens * len(agents))
-                    retrieval.add(prefix + "/dt_valid_tokens", valid.sum())
-                    controlled.update((env.allies[i], action) for i, action in zip(agents, actions))
-                with latency.measure("enemy_actions"):
-                    actions = env.actions(controlled)
-                with latency.measure("environment_step" if env.stepped else "environment_step_cold"):
-                    reward, done, timeout, win = env.step(actions)
-                env.stepped = True
-                rewards[-1] = reward
-                terminal[-1] = done and not timeout
-                action_history[-1] = np.array([int(actions[unit]) for unit in env.allies])
-                if done:
-                    break
-            else:
-                raise RuntimeError(f"TABX did not end task {task} (seed {seed}) within {limit} steps")
-            latency.bucket = None
-            retrieval.merge(episode_retrieval)
-            hits = [episode_retrieval.values[f"{bucket}/online_hit_ratio"] for bucket in BUCKETS]
-            online_hits, retrieved = map(sum, zip(*hits))
-            row = dict(checkpoint=str(checkpoint), optimizer_step=step, task=task, seed=seed,
-                       enemy_policy=env.enemy_policy, task_episode=number,
-                       sampling_probability=epsilon, online_hit_ratio=online_hits / retrieved if retrieved else None,
-                       action_trace_sha256=sha256(np.asarray(action_history, dtype="<i8").tobytes()).hexdigest(),
-                       win=win, episode_length=len(rewards), timeout=timeout, index_version=memory.version,
-                       **{"return": sum(rewards)})
-            if mode == POSITIVE_ALIVE:
-                total = row["return"]
-                stats = env.last_combat_stats
-                if (not stats or min(rewards) < 0 or not (total == 2 if win else 0 <= total <= 1)
-                        or total != stats["dense_sum"] + stats["win_bonus"]):
-                    raise ValueError(f"Invalid {mode} return for task {task}, seed {seed}: win={win}, return={total}")
-                row.update(reward_mode=mode, **stats)
-            append_json(directory / "episodes.jsonl", row)
-            rows.append(row)
-            if number < len(seeds):
-                with latency.measure("online_index_dem_encode", cuda=True):
-                    ep = Trajectory(np.asarray(observations), np.asarray(action_history), np.asarray(rewards, dtype=np.float32),
-                                    np.asarray(terminal), np.asarray(alive_history))
-                    memory.insert(model, ep)
-    memory.online.clear()
-    timings = latency.summary()
-    for module in ("dem_encode", "faiss_retrieval", "dt_inference"):
-        timings.setdefault(f"385-512/{module}", {"count": 0})
-    return summarize(rows), timings, retrieval
+    from .eval_tools.options import options
+    from .eval_tools.scheduler import run_evaluation
+    from .eval_tools.writer import Writer
+
+    opts = dict(options(None, protocol), seed_mode="custom")
+    with Writer(directory, protocol, opts) as writer:
+        result = run_evaluation(model, memory, config, env, protocol, opts, writer, device, checkpoint, step)
+        writer.progress([], "complete")
+        return result
 
 
 def summarize(rows):

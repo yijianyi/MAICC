@@ -112,14 +112,61 @@ python -m src.tabx_maicc --evaluate-checkpoint "$FINAL_CHECKPOINT" \
 
 Evaluation runs in one process. It loads the checkpoint's model and retrieval
 config, observation scales and episode cap (512 by default). Use the same
-training records for the offline retrieval bank. HDF5 data versions include
-the shard SHA-256 values declared in the manifests, episode identities and
-training cap. A DT checkpoint records its index root and index version. Pass `--index-root` if the bank has been moved.
+training records for the offline retrieval bank. Evaluation checks the complete
+ordered episode list, reward contract, dimensions, offsets and sources.
+It uses the saved index directory name when the training split is available.
+Pass `--index-root` if the bank has moved. A missing index or split triggers
+a private rebuild in the evaluation output. Keep input files immutable because
+these structural checks cannot detect every same-size substitution.
+
 A full MAICC team plays the TABX Medium preset. Each completed episode can
 enter online memory for the same task. The memory resets when the task changes,
 and with `k=2` it can first contribute on episode three. Terminal wins and
 timeouts come from TABX, which decides the win by team HP ratio at the pinned
 revision. The Medium heuristic receives raw environment observations.
+
+### Parallel evaluation and replay
+
+Set `BASE` to the training output root, `FINAL_CHECKPOINT` to the DT file inside
+its original run and `BANK` to the task JSON. Planning needs only Python, Git,
+the checkpoint path, run metadata and split manifests.
+
+```bash
+common=(--base "$BASE" --checkpoint "$FINAL_CHECKPOINT" --task-bank "$BANK")
+python eval_1206.py full "${common[@]}" --parallel-tasks 12 --plan-only
+python eval_1206.py full "${common[@]}" --parallel-tasks 2 --task-ids 23 130 \
+  --action-mode greedy --seed-mode train --selection-seed 1220 --dt-query-batch 16
+```
+
+The default standard protocol uses seeds 101–120 for 30 tasks. Use
+`--seed-start 201` to move that range. The `train` diagnostic samples 20 seeds
+per task before task filtering. It is available only for `full`. Both
+`smoke` and `heldout` retain the original short and unseen protocols.
+The default action policy is `decay`. One slot preserves the original model
+batch shape. Compare traces before treating larger batches as equivalent.
+
+The script prints the evaluation root. Repeat the same invocation with
+`--resume-eval "$OUT"` to reuse verified tasks and restart incomplete tasks
+at episode one. The launcher defaults to full traces. The lower-level module
+defaults to summary. Use `--trace-tasks 130 --trace-episodes 1 2 20` to limit
+detail without reducing the evaluated set, or `--trace-level summary` to
+omit HDF5 output. Check the stage and retrieval CSVs alongside the original
+metrics and combat reports.
+
+```bash
+replay=(python -m src.tabx_maicc.eval_tools.replay --run "$OUT" --task 130 --episode 1)
+"${replay[@]}" --events
+"${replay[@]}" --step 1 --unit unit_02 --candidates
+"${replay[@]}" --verify
+"${replay[@]}" --compare-run "$OTHER_OUT"
+```
+
+Use `--file episode.h5` for standalone inspection. Steps start at one.
+The optional `--verify-env` requires JAX and the pinned TABX checkout.
+The per-run `eval_inputs.json` maps offline source indices to episode keys,
+and `contexts.h5` stores the actual agent histories. Online source indices
+start at zero within the task. To unpack the DT valid mask use
+`numpy.unpackbits(valid_bits)[:sum(widths)]`.
 
 Use `--encoder-checkpoint` with `--dt-updates` for offline DT training from a
 frozen encoder. Retrain CEM/DEM, rebuild the index and retrain DT after changing

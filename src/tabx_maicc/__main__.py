@@ -18,8 +18,9 @@ import yaml
 
 from src.tabx_reward.spec import LEGACY, POSITIVE_ALIVE, resolve_spec, reward_identity, validate_reward_identity
 from src.utils.logging import Logger, get_logger
-from .data import Records, digest, fit_observation_scale
-from .evaluate import TABXRollout, load_protocol, rollouts
+from .data import Records, fit_observation_scale
+from .evaluate import TABXRollout, load_protocol
+from .eval_tools.options import DEFAULTS, add_options
 from .h5_records import discover_h5_inputs, file_digest, verify_h5_shard
 from .memory import Memory, retrieval_preflight
 from .metrics import append_json
@@ -57,6 +58,7 @@ def arguments():
     source.add_argument("--resume-dt", type=Path, help="Resume a DT checkpoint up to the total --dt-updates")
     source.add_argument("--evaluate-checkpoint", type=Path)
     parser.add_argument("--tensorboard", action="store_true")
+    add_options(parser)
     args = parser.parse_args()
     if args.evaluate_checkpoint:
         if args.em_updates or args.dt_updates:
@@ -68,6 +70,9 @@ def arguments():
         if int(os.environ.get("WORLD_SIZE", 1)) != 1:
             parser.error("Run --evaluate-checkpoint in a single process")
     else:
+        for key in (*DEFAULTS, "seed_manifest", "resume_eval"):
+            if vars(args).pop(key) is not None:
+                parser.error("Evaluation options require --evaluate-checkpoint")
         if min(args.em_updates, args.dt_updates) < 0 or (args.seed is not None and args.seed < 0):
             parser.error("Training requires nonnegative update budgets and seed")
         if args.seed is None and not (args.resume_em or args.resume_dt):
@@ -431,74 +436,124 @@ def train_offline(args, device, rank, world):
 
 
 def evaluate_checkpoint(args, device):
-    checkpoint_path = args.evaluate_checkpoint.resolve()
-    state = load_checkpoint(checkpoint_path)
-    if state.get("semantics_version") != 2 or state["stage"] != "dt" or not state.get("index_version"):
-        raise ValueError("Evaluation requires a DT checkpoint with a saved DEM index version")
-    config = state["config"]
-    labels = state["action_labels"]
-    identity = checkpoint_reward(state)
-    if checkpoint_path.parent.name == "checkpoints" and checkpoint_path.parent.parent.name == "dt":
-        run_file = checkpoint_path.parents[2] / "run.json"
-        if run_file.is_file():
-            run = json.loads(run_file.read_text())
-            validate_reward_identity(checkpoint_reward(run, str(run_file)), identity["mode"], source=str(run_file))
-            if identity["mode"] == POSITIVE_ALIVE and any(
-                    run.get(k) != state[k] for k in ("index_version", "train_version", "validation_version")):
-                raise ValueError(f"Checkpoint and {run_file} use different data or index versions")
-    train = Records(args.train_records, config["episode_limit"], labels)
-    mode = check_reward_data(config, labels, train)
-    if tuple(state["schema"]) != train.schema or state["train_version"] != train.version:
-        raise ValueError("Evaluation requires the checkpoint's training records and model schema")
-    bank_hash = file_digest(args.task_bank)
-    if mode == POSITIVE_ALIVE and bank_hash not in train.bank_hashes:
-        raise ValueError("Evaluation task bank does not match the training bank_hash")
-    train.observation_scale = config["observation_scaling"]
+    from importlib.metadata import PackageNotFoundError, version
+    from time import perf_counter
 
-    model = TABXAgent(config, train.schema).to(device)
-    model.load_state_dict(state["model"])
-    model.eval()
-    index_root = args.index_root or Path(state.get("index_root", args.results / "indices"))
-    memory = Memory(model, train, config, index_root, device)
-    if state["index_version"] != memory.version:
-        raise ValueError("Checkpoint index version does not match its frozen encoder or training data")
-    if (mode == POSITIVE_ALIVE and args.index_root and not memory.path.is_dir()
-            and any(index_root.rglob("returns.npy"))):
-        raise ValueError(f"Supplied index root does not contain checkpoint index {memory.version}")
+    import faiss
 
+    from .eval_tools.inputs import EvalMemory, EvalRecords, read_eval_checkpoint
+    from .eval_tools.options import options
+    from .eval_tools.protocol import read, verify_manifest
+    from .eval_tools.scheduler import run_evaluation
+    from .eval_tools.trace import parameters
+    from .eval_tools.writer import Writer
+
+    start = perf_counter()
+    checkpoint = args.evaluate_checkpoint.resolve()
+    state, mode, run, training = read_eval_checkpoint(checkpoint, load_checkpoint)
+    config, labels = state["config"], state["action_labels"]
+    train = EvalRecords(args.train_records, config, labels, mode)
+    data_seconds = perf_counter() - start
+    if tuple(state["schema"]) != train.schema:
+        raise ValueError("Invalid evaluation schema")
+    split = run / "train_split.json" if run else None
+    ordered = bool(split and split.is_file())
+    if ordered and read(split)["episodes"] != train.metadata["episodes"]:
+        raise ValueError(f"Training episode order differs from {split}")
     protocol = load_protocol(args.eval_protocol)
+    manifest = verify_manifest(run, protocol, getattr(args, "seed_manifest", None))
+    opts = dict(options(args, protocol), seed_mode=manifest["seed_mode"])
+    model = TABXAgent(config, train.schema).to(device)
+    model.load_state_dict(state["model"], strict=True)
+    model.eval()
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     env = TABXRollout(args.tabx_repo, args.task_bank, protocol, train.schema,
                       config["episode_limit"], train.observation_scale, reward_mode=mode)
-    run_dir, logger = start_run(args, config, rank=0, world=1)
-    logger.console_logger.info("TABX environment %s at %s, enemy policy %s",
-                               env.provenance["environment_module"], env.provenance["revision"], env.enemy_policy)
-    logger.console_logger.info("Opening/building DEM index %s", memory.path)
-    memory.build(model)
-    memory.open()
-    metadata = {
-        "mode": "evaluation", "checkpoint": str(checkpoint_path), "optimizer_step": state["state"]["optimizer_step"],
-        "config": config, "schema": train.schema, "train_version": train.version, "action_labels": labels,
-        "index_version": memory.version, "index_path": str(memory.path.resolve()), "enemy_policy": env.enemy_policy,
-        "task_bank_sha256": bank_hash, "eval_protocol_version": digest(protocol),
-        "tabx_reward": identity, "reward_audit": reward_audit(mode),
-        "tabx_revision": env.provenance["revision"], "tabx_source": env.provenance,
-    }
-    write_json(run_dir / "run.json", {**metadata, "arguments": vars(args), "command": sys.argv})
-    write_json(run_dir / "eval_protocol.json", protocol)
-
+    resume = getattr(args, "resume_eval", None)
+    root = (resume or args.results).resolve()
+    if not resume and root.is_dir() and any(root.iterdir()) and not (
+            getattr(args, "seed_manifest", None) and args.seed_manifest.resolve() == root / "seed_manifest.json"
+            and args.eval_protocol.resolve() == root / "protocol.json" and not (root / "eval_inputs.json").exists()):
+        root = root / f"eval-{uuid4().hex[:10]}"
+    args.results = root
+    index_root = args.index_root or state.get("index_root") or training.get("index_root") or root / "indices"
+    saved = (state.get("index_version") or training.get("index_version")) if ordered else None
+    memory = EvalMemory(train, config, device, index_root, saved, root / "cache/index")
     step = state["state"]["optimizer_step"]
-    summary, latency, retrieval = rollouts(model, memory, config, env, protocol, device,
-                                           checkpoint_path, step, run_dir)
-    write_json(run_dir / "eval_summary.json", {
-        **summary, "checkpoint": str(checkpoint_path), "enemy_policy": env.enemy_policy,
-        "tabx_reward": identity, "reward_audit": metadata["reward_audit"],
-        "latency": latency, "retrieval": retrieval.scalars(),
-    })
-    logger.log_stat("eval/win_rate", summary["win_rate"], step)
-    logger.console_logger.info("MAICC vs TABX Medium: %d/%d wins (%.2f%%)",
-                               summary["wins"], summary["episodes"], 100 * summary["win_rate"])
-    logger.jsonl.close()
+    keys = ("n_embd", "n_layer", "n_head", "hidden_dim", "episode_limit", "k", "seed", "min_return",
+            "max_return", "return_weight", "individual_return_weight", "n_candidates", "max_similarity",
+            "observation_scaling", "normalize_observations", "tabx_reward_mode", "amp", "dropout")
+    inputs = dict(checkpoint=str(checkpoint), optimizer_step=step, config={k: config[k] for k in keys if k in config},
+                  schema=list(train.schema), action_labels=labels, task_bank=str(args.task_bank.resolve()),
+                  tabx_revision=env.provenance["revision"], enemy_policy=env.enemy_policy, device=str(device),
+                  eval_options=opts, parameters=parameters(env), protocol=protocol, seed_manifest=manifest,
+                  tabx_reward={"mode": mode}, reward_spec=resolve_spec(mode), index_source=memory.index_source,
+                  index_path=str(memory.path), index_width=memory.width, candidates=int(train.steps.sum()),
+                  training_episodes=len(train.episodes), train_split=str(split) if ordered else None,
+                  train_records=[str(p.resolve()) for p in args.train_records])
+    snapshot = dict(inputs, episodes=train.metadata["episodes"], records=train.records)
+    snapshot = json.loads(json.dumps(snapshot, allow_nan=False))
+    if resume:
+        prior = read(root / "eval_inputs.json")
+        mismatch = sorted(k for k in prior.keys() | snapshot.keys() if prior.get(k) != snapshot.get(k))
+        if mismatch:
+            raise ValueError(f"Resume inputs differ: {mismatch}")
+        for name, frozen in (("protocol", protocol), ("seed_manifest", manifest)):
+            if read(root / f"{name}.json") != frozen:
+                raise ValueError(f"Resume mismatch in {name}")
+        run_dir = (root / read(root / "progress.json")["directory"]).resolve()
+        if not run_dir.is_relative_to(root) or not run_dir.is_dir():
+            raise ValueError("Invalid resume directory")
+        logger = Logger(get_logger())
+        logger.console_logger.setLevel(logging.INFO)
+        logger.setup_jsonl(run_dir / "curves.jsonl", history=5)
+    else:
+        run_dir, logger = start_run(args, config, rank=0, world=1)
+        write_json(root / "eval_inputs.json", snapshot)
+        write_json(root / "protocol.json", protocol)
+        write_json(root / "seed_manifest.json", manifest)
+    print("评估目录", root, flush=True)
+    libraries = {}
+    for name in ("torch", "numpy", "jax", "jaxlib", "flax", "chex", "faiss-cpu", "faiss-gpu", "h5py"):
+        try:
+            libraries[name] = version(name)
+        except PackageNotFoundError:
+            pass
+    libraries["faiss"] = faiss.__version__
+    metadata = dict(inputs, mode="evaluation", tabx_source=env.provenance,
+                    eval_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
+                    training_commit=training.get("git_commit"), training_run=str(run) if run else None,
+                    libraries=libraries, python=sys.version, precision=str(next(model.parameters()).dtype),
+                    prng=str(env.jax.config.jax_default_prng_impl) if hasattr(env, "jax") else None,
+                    wrapper="src/tabx_maicc/reward_wrapper.py" if mode == POSITIVE_ALIVE else None,
+                    outcome="Pinned TABX is_win including timeout", arguments=vars(args), command=sys.argv)
+    try:
+        with Writer(run_dir, protocol, opts, root, bool(resume)) as writer:
+            if resume and (run_dir / "run.json").exists():
+                previous = read(run_dir / "run.json")
+                append_json(run_dir / "prior_runs.jsonl", previous)
+            write_json(run_dir / "run.json", metadata)
+            write_json(run_dir / "eval_protocol.json", protocol)
+            if memory.index_source == "cache":
+                memory.build(model)
+            memory.open()
+            startup = perf_counter() - start
+            summary, latency, retrieval = run_evaluation(model, memory, config, env, protocol, opts, writer,
+                                                         device, checkpoint, step)
+            latency["performance"].update(startup_seconds=startup, data_seconds=data_seconds,
+                                          total_seconds=perf_counter()-start)
+            write_json(run_dir / "eval_summary.json", {
+                **summary, "checkpoint": str(checkpoint), "enemy_policy": env.enemy_policy,
+                "tabx_reward": inputs["tabx_reward"], "reward_spec": inputs["reward_spec"],
+                "eval_options": opts, "latency": latency, "retrieval": retrieval.scalars(),
+            })
+            logger.log_stat("eval/win_rate", summary["win_rate"], step)
+            from .eval_tools.report import report
+            report(root, protocol)
+            writer.progress([], "complete")
+    finally:
+        logger.jsonl.close()
 
 
 if __name__ == "__main__":

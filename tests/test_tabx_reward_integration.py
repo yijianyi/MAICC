@@ -349,14 +349,30 @@ class RewardIntegrationTests(unittest.TestCase):
         args.task_bank, args.tabx_repo, args.evaluate_checkpoint = self.bank, REPO, dt
         insert = Memory.insert
         with patch.object(entry, "TABXRollout", ScriptedRollout), patch.object(
-                Memory, "insert", autospec=True, side_effect=insert) as remember:
+                Memory, "insert", autospec=True, side_effect=insert) as remember, patch.object(
+                entry, "checkpoint_reward", side_effect=AssertionError), patch.object(
+                entry, "file_digest", side_effect=AssertionError), patch(
+                "src.tabx_maicc.memory.encoder_version", side_effect=AssertionError), patch(
+                "src.tabx_maicc.h5_records.file_digest", side_effect=AssertionError), patch(
+                "src.tabx_maicc.data.digest", side_effect=AssertionError), patch(
+                "src.tabx_reward.spec.reward_identity", side_effect=AssertionError):
             entry.evaluate_checkpoint(args, device)
+            progress = json.loads((args.results / "progress.json").read_text())
+            self.assertEqual(progress["status"], "complete")
+            args.resume_eval = args.results
+            with patch.object(ScriptedRollout, "reset", side_effect=AssertionError):
+                entry.evaluate_checkpoint(args, device)
+            args.action_mode = "greedy"
+            with self.assertRaisesRegex(ValueError, "eval_options"):
+                entry.evaluate_checkpoint(args, device)
         remember.assert_called_once()
         np.testing.assert_array_equal(remember.call_args.args[-1].rewards, [0.25, 1.75])
         summary_path = next(args.results.rglob("eval_summary.json"))
         summary = json.loads(summary_path.read_text())
         self.assertEqual((summary["wins"], summary["episodes"]), (1, 3))
-        self.assertEqual(summary["tabx_reward"], identity)
+        self.assertEqual(summary["tabx_reward"], {"mode": POSITIVE_ALIVE})
+        self.assertEqual(summary["reward_spec"], entry.resolve_spec(POSITIVE_ALIVE))
+        self.assertNotIn("sha256", json.dumps(summary))
         rows = [json.loads(line) for line in (summary_path.parent / "episodes.jsonl").read_text().splitlines()]
         self.assertEqual([e["return"] for e in rows], [2, 0.75, 0.75])
         eval_1206.report(args.results, plan)
