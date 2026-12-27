@@ -185,3 +185,61 @@ def test_run_ownership_and_sources(tmp_path):
     assert entries["sources_detail"][0]["seed"] == 9 and entries["sources_detail"][1] is None
     with pytest.raises(ValueError, match="Negative"):
         annotate_sources(entries, {"candidates": 2, "online": False}, None, row, hits=False)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("damage_reward", 0.99),
+        ("kill_reward", float("nan")),
+        ("alive_hp_weight", float("inf")),
+        ("dynamic_win_bonus", 1),
+        ("quantization_bits", 20.0),
+        ("initial_mask", False),
+        ("kill_reward", True),
+    ],
+)
+def test_conflicting_audit(name, value):
+    from src.tabx_maicc.eval_tools.report import reward_mode
+    from src.tabx_reward.spec import POSITIVE_ALIVE, resolve_spec
+
+    record = {
+        "tabx_reward": {"mode": POSITIVE_ALIVE},
+        "reward_spec": resolve_spec(POSITIVE_ALIVE),
+        "reward_audit": {"spec": {name: value}},
+    }
+    with pytest.raises(ValueError, match=rf"run.json: reward_audit.spec.{name}"):
+        reward_mode(record, source="run.json")
+    record["reward_audit"]["spec"] = None
+    with pytest.raises(ValueError, match="must be an object"):
+        reward_mode(record)
+
+
+def test_training_revision_and_checkpoint(tmp_path):
+    from src.tabx_maicc.eval_tools.inputs import read_eval_checkpoint, training_revision
+    from src.tabx_reward.spec import POSITIVE_ALIVE
+
+    state = {
+        "config": {"episode_limit": 2, "tabx_reward_mode": POSITIVE_ALIVE, "min_return": 0, "max_return": 2},
+        "stage": "dt",
+        "semantics_version": 2,
+        "tabx_reward": {"mode": POSITIVE_ALIVE},
+        "reward": {"mode": "shared_team_0"},
+        "action_labels": "behavior",
+        "git_commit": "old",
+    }
+    ckpt = tmp_path / "dt/checkpoints/00126563.pt"
+    run = tmp_path / "run.json"
+    audit = {"maicc_commit": "15a2f58", "spec": {"damage_reward": 0.99}}
+    assert training_revision({}, state)["training_commit"] == "old"
+    assert training_revision({}, {})["training_commit"] is None
+    info = training_revision({"reward_audit": audit}, state)
+    assert info["training_commit"] == "15a2f58" and info["training_commit_conflict"]
+    assert info["training_commit_source"] == "run.reward_audit.maicc_commit"
+    read_eval_checkpoint(ckpt, lambda _: state)
+    bad = dict(state, reward_audit=audit)
+    with pytest.raises(ValueError, match="00126563.pt: reward_audit.spec.damage_reward"):
+        read_eval_checkpoint(ckpt, lambda _: bad)
+    run.write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match="run.json: reward_audit.spec.damage_reward"):
+        read_eval_checkpoint(ckpt, lambda _: state)

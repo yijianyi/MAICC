@@ -441,7 +441,7 @@ def evaluate_checkpoint(args, device):
 
     import faiss
 
-    from .eval_tools.inputs import EvalMemory, EvalRecords, read_eval_checkpoint
+    from .eval_tools.inputs import EvalMemory, EvalRecords, read_eval_checkpoint, training_revision
     from .eval_tools.options import options
     from .eval_tools.protocol import read, verify_manifest
     from .eval_tools.scheduler import run_evaluation
@@ -524,11 +524,12 @@ def evaluate_checkpoint(args, device):
     metadata = dict(inputs, mode="evaluation", tabx_source=env.provenance,
                     eval_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                     dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
-                    training_commit=training.get("git_commit"), training_run=str(run) if run else None,
+                    training_run=str(run) if run else None,
                     libraries=libraries, python=sys.version, precision=str(next(model.parameters()).dtype),
                     prng=str(env.jax.config.jax_default_prng_impl) if hasattr(env, "jax") else None,
                     wrapper="src/tabx_maicc/reward_wrapper.py" if mode == POSITIVE_ALIVE else None,
                     outcome="Pinned TABX is_win including timeout", arguments=vars(args), command=sys.argv)
+    metadata.update(training_revision(training, state))
     try:
         with Writer(run_dir, protocol, opts, root, bool(resume)) as writer:
             if resume and (run_dir / "run.json").exists():

@@ -15,12 +15,30 @@ from .protocol import read
 from .report import reward_mode
 
 
+def training_revision(training, state):
+    found = {}
+    for label, record in (("run", training), ("checkpoint", state)):
+        for path in ("reward_audit.maicc_commit", "git_commit", "maicc_commit"):
+            value = record
+            for key in path.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            if isinstance(value, str) and value.strip():
+                found[f"{label}.{path}"] = value.strip()
+    key = next(iter(found), None)
+    return {
+        "training_commit": found.get(key),
+        "training_commit_source": key,
+        "training_commit_conflict": len(set(found.values())) > 1,
+        "training_commit_candidates": found,
+    }
+
+
 def read_eval_checkpoint(path, load):
     state = load(path)
     if state.get("semantics_version") != 2 or state.get("stage") != "dt":
         raise ValueError("Evaluation requires a semantics v2 DT checkpoint")
     config = state["config"]
-    mode = reward_mode(state)
+    mode = reward_mode(state, source=path)
     labels = state["action_labels"]
     if labels not in ("behavior", "reference") or not 0 < config["episode_limit"] <= 512:
         raise ValueError("Invalid action labels or episode limit")
@@ -35,7 +53,7 @@ def read_eval_checkpoint(path, load):
     run = path.parents[2] if path.parent.name == "checkpoints" and path.parent.parent.name == "dt" else None
     meta = read(run / "run.json") if run and (run / "run.json").exists() else {}
     if meta:
-        reward_mode(meta, mode)
+        reward_mode(meta, mode, source=run / "run.json")
         if meta.get("action_labels", labels) != labels or (
             mode == POSITIVE_ALIVE and meta.get("reward", {}).get("mode") != "shared_team_0"
         ):
@@ -90,7 +108,7 @@ class EvalRecords(Records):
                         "layout_version"
                     ) != metadata.get("layout_version"):
                         raise ValueError(f"Conflicting shard {file}")
-                    reward_mode(metadata, mode, "reward_relabel")
+                    reward_mode(metadata, mode, "reward_relabel", source=path)
         if paths and mode != LEGACY or shards and self.teacher:
             raise ValueError("Incompatible labels or reward for record format")
         for path in sorted(paths):
@@ -114,7 +132,7 @@ class EvalRecords(Records):
         array.cache_clear()
 
     def check_metadata(self, shard, metadata):
-        reward_mode(metadata, self.mode, "reward_relabel")
+        reward_mode(metadata, self.mode, "reward_relabel", source=shard.path)
         if any(
             str(metadata.get(k)) != str(shard.metadata.get(k))
             for k in ("task_id", "tier", "checkpoint_hash", "layout_version")

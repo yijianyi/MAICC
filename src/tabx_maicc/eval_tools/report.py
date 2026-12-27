@@ -11,27 +11,46 @@ from .fields import ATTACK_COUNTS
 from .protocol import read
 
 
-def reward_mode(record, expected=None, field="tabx_reward"):
-    identity = record.get(field, {})
-    if not isinstance(identity, dict) or (field in record and "mode" not in identity):
-        raise ValueError(f"Invalid {field} mode")
-    mode = identity.get("mode", record.get("config", {}).get("tabx_reward_mode", LEGACY))
-    spec = resolve_spec(mode)
-    if (
-        expected is not None
-        and mode != expected
-        or record.get("config", {}).get("tabx_reward_mode", mode) != mode
+def reward_mode(record, expected=None, field="tabx_reward", *, source="record"):
+    def mapping(parent, key, path):
+        obj = parent.get(key, {})
+        if not isinstance(obj, dict):
+            raise ValueError(f"{source}: {path} must be an object")
+        return obj
+
+    identity = mapping(record, field, field)
+    if field in record and "mode" not in identity:
+        raise ValueError(f"{source}: missing {field}.mode")
+    config = mapping(record, "config", "config")
+    mode = identity.get("mode", config.get("tabx_reward_mode", LEGACY))
+    if (expected is not None and mode != expected) or config.get("tabx_reward_mode", mode) != mode:
+        raise ValueError(f"{source}: inconsistent reward mode {mode}, expected {expected}")
+    try:
+        spec = resolve_spec(mode)
+    except ValueError as exc:
+        raise ValueError(f"{source}: {exc}") from exc
+    audit = mapping(record, "reward_audit", "reward_audit")
+    for path, params in (
+        (field, identity),
+        (f"{field}.spec", mapping(identity, "spec", f"{field}.spec")),
+        (f"{field}.reward_spec", mapping(identity, "reward_spec", f"{field}.reward_spec")),
+        ("reward_spec", mapping(record, "reward_spec", "reward_spec")),
+        ("reward_audit.spec", mapping(audit, "spec", "reward_audit.spec")),
     ):
-        raise ValueError(f"Inconsistent reward mode {mode}, expected {expected}")
-    for params in (
-        identity,
-        identity.get("spec", {}),
-        identity.get("reward_spec", {}),
-        record.get("reward_spec", {}),
-    ):
-        for k in spec.keys() & params.keys():
-            if params[k] != spec[k]:
-                raise ValueError(f"Invalid reward parameter {k}")
+        for name, ref in spec.items():
+            if name not in params:
+                continue
+            value = params[name]
+            if isinstance(ref, float):
+                ok = (
+                    type(value) in (int, float)
+                    and math.isfinite(value)
+                    and math.isclose(value, ref, rel_tol=0.0, abs_tol=1e-7)
+                )
+            else:
+                ok = type(value) is type(ref) and value == ref
+            if not ok:
+                raise ValueError(f"{source}: {path}.{name} expected {ref!r}, got {value!r}")
     return mode
 
 
@@ -218,11 +237,11 @@ def report(out, plan):
         e.setdefault("task_episode", n)
     if (summary["episodes"], summary["wins"]) != (len(episodes), sum(e["win"] for e in episodes)):
         raise SystemExit("对局记录和胜率汇总不一致。")
-    mode = reward_mode(summary)
+    mode = reward_mode(summary, source=summary_path)
     run_file = summary_path.parent / "run.json"
     if run_file.is_file():
         run = read(run_file)
-        reward_mode(run, mode)
+        reward_mode(run, mode, source=run_file)
     groups = {"ALL": episodes}
     for case in plan["tasks"]:
         task = case["task"]
