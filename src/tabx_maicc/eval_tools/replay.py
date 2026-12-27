@@ -6,6 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .sources import annotate_sources, describe_source as describe_source, read_run_inputs
+
+_UNSET = object()
+
 
 def meta(h):
     return json.loads(h["meta/json"][()])
@@ -194,7 +198,7 @@ def decode(obs, i):
     }
 
 
-def step_view(h, t, i, candidates=False):
+def step_view(h, t, i, candidates=False, *, inputs=_UNSET):
     m = meta(h)
     require(0 <= t < m["row"]["episode_length"] and 0 <= i < 20, "Invalid step or unit")
 
@@ -228,6 +232,21 @@ def step_view(h, t, i, candidates=False):
         "legal": h["frames/avail_actions"][t, i],
         "effects": group("transitions/units", i),
     }
+    keys = m["unit_keys"]
+    for field in ("visible", "attackable"):
+        mask = h["frames/" + field][t, i].astype(bool).reshape(20)
+        result[field + "_mask"] = mask
+        result[field + "_units"] = [keys[j] for j in np.flatnonzero(mask) if j != i]
+    hit = int(result["effects"]["hit_target"])
+    require(-1 <= hit < len(keys), "Invalid hit_target")
+    result.update(
+        attack_legal=bool(result["legal"][m["action_names"].index("ATTACK")]),
+        attack_target_raw=int(h["frames/attack_target_raw"][t, i]),
+        hit_target=keys[hit] if hit >= 0 else None,
+        reward=h["transitions/reward"][t],
+        native_reward=h["transitions/native_reward"][t] if "transitions/native_reward" in h else None,
+        reward_parts={k: v[t] for k, v in h.get("transitions/reward_parts", {}).items()},
+    )
     if not h["decisions/active"][t, i]:
         result["decision"] = "无有效模型决策"
     elif i < 10:
@@ -239,24 +258,11 @@ def step_view(h, t, i, candidates=False):
         )
         if candidates:
             result["candidates"] = group("retrieval/candidates", i)
-        # Keep standalone traces readable even when the run-level source table is absent.
-        file = Path(h.filename).resolve()
-        table = next(
-            (p / "eval_inputs.json" for p in file.parents[:4] if (p / "eval_inputs.json").is_file()), None
-        )
-        if table:
-            episodes = json.loads(table.read_text())["episodes"]
-            for field in ("hits", "candidates"):
-                entries = result.get(field, {})
-                names = []
-                for src in entries.get("source", []):
-                    if src < 0:
-                        names.append(None)
-                    elif result["query"]["online"]:
-                        names.append(f"task-{m['row']['task']}/ep-{src + 1}")
-                    else:
-                        names.append(episodes[src])
-                entries["episode_key"] = names
+        if inputs is _UNSET:
+            inputs = read_run_inputs(h.filename, m)
+        for field in ("hits", "candidates"):
+            if field in result:
+                annotate_sources(result[field], result["query"], inputs, m["row"], hits=field == "hits")
     else:
         result.update(
             epsilon=m["enemy_epsilon"],
@@ -509,7 +515,12 @@ def main():
             diff = result["actions"]
             if diff and "units" in diff:
                 i = meta(a)["unit_keys"].index(diff["units"][0]["unit"])
-                show([step_view(h, diff["t"], i, args.candidates) for h in (a, b)])
+                show(
+                    [
+                        step_view(h, diff["t"], i, args.candidates, inputs=read_run_inputs(file, meta(h), root))
+                        for h, file, root in ((a, path, args.run), (b, other, args.compare_run))
+                    ]
+                )
         return
     if not path:
         parser.error("缺少逐步记录，该局未选择 full 日志")
@@ -517,6 +528,11 @@ def main():
         m = meta(h)
         show(m["row"])
         i = m["unit_keys"].index(args.unit) if args.unit else None
+        inputs = (
+            read_run_inputs(path, m, args.run)
+            if (args.step is not None and not args.events or args.verify or args.verify_env)
+            else None
+        )
         if args.events:
             for event in h["events"]:
                 t, kind, unit, target, value = event
@@ -527,7 +543,7 @@ def main():
                 ):
                     print(f"step={t + 1} t={t} {kind.decode()} unit={unit} target={target} value={value}")
         elif args.step is not None:
-            show(step_view(h, args.step - 1, i or 0, args.candidates))
+            show(step_view(h, args.step - 1, i or 0, args.candidates, inputs=inputs))
         if args.verify or args.verify_env:
             if args.run and m["row"]["valid_hits"]:
                 db = path.parents[2] / "contexts.h5"

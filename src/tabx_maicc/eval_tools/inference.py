@@ -6,7 +6,7 @@ import torch as th
 from ..data import BUCKETS
 from ..evaluate import policy_details
 from ..memory import Query, decision_batch
-from .fields import fill_value
+from .fields import context_name, fill_value
 
 
 def scatter(data, key, idx, values, n=10):
@@ -15,10 +15,6 @@ def scatter(data, key, idx, values, n=10):
         fill = fill_value(values.dtype)
         data[key] = np.full((n, *values.shape[1:]), fill, dtype=values.dtype)
     data[key][idx] = values
-
-
-def context_name(task, online, source, agent):
-    return f"online-{task}-{source + 1}-{agent}" if online else f"offline-{source}-{agent}"
 
 
 class Observer:

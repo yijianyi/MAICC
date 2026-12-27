@@ -510,6 +510,7 @@ def evaluate_checkpoint(args, device):
     else:
         run_dir, logger = start_run(args, config, rank=0, world=1)
         write_json(root / "eval_inputs.json", snapshot)
+        write_json(root / "source_columns.json", [list(map(int, ep.columns)) for ep in train.episodes])
         write_json(root / "protocol.json", protocol)
         write_json(root / "seed_manifest.json", manifest)
     print("评估目录", root, flush=True)

@@ -136,3 +136,52 @@ def test_plan_only_needs_no_runtime_or_server_files(tmp_path, monkeypatch):
     assert checks["episodes"] == 600 and checks["eval_options"]["slots"] == 12
     assert checks["eval_options"]["trace_level"] == "full"
     assert {f.name for f in path.iterdir()} == {"checks.json", "protocol.json", "seed_manifest.json"}
+
+
+def test_run_ownership_and_sources(tmp_path):
+    from src.tabx_maicc.eval_tools.replay import read_run_inputs, describe_source
+    from src.tabx_maicc.eval_tools.sources import annotate_sources
+
+    row = {"task": "130", "task_episode": 3, "seed": 102}
+    m = {"row": row, "run_id": "seed-x"}
+    for tier in ("half", "full"):
+        root = tmp_path / tier
+        run = root / "width-64/k-2/seed-x"
+        file = run / "traces/task-130/ep-003.h5"
+        file.parent.mkdir(parents=True)
+        file.touch()
+        table = {
+            "episodes": [f"h5/130/{tier}/0001/seed-9", "npy/raw"],
+            "protocol": {"tasks": [{"task": "130", "seeds": [0, 101, 102]}]},
+        }
+        (root / "eval_inputs.json").write_text(json.dumps(table))
+        (root / "progress.json").write_text(json.dumps({"directory": str(run.relative_to(root))}))
+        assert (
+            read_run_inputs(file, m, root) == read_run_inputs(file, m, run) == read_run_inputs(file, m) == table
+        )
+        assert describe_source(table, row, False, 0, 1)["tier"] == tier
+        assert describe_source(table, row, False, 1, 0)["episode_key"] == "npy/raw"
+        assert describe_source(table, row, True, 0, 0)["seed"] == 0
+        assert describe_source(None, row, True, 0, 2)["context_key"] == "online-130-1-2"
+        assert describe_source(None, row, False, 0, 2)["reason"] == "missing_source_table"
+        for online in (True, False):
+            with pytest.raises(ValueError):
+                describe_source(table, row, online, 2, 1)
+        wrong = dict(m, run_id="wrong")
+        assert read_run_inputs(file, wrong) is None
+        with pytest.raises(ValueError, match="does not match"):
+            read_run_inputs(file, wrong, root)
+        table["protocol"]["tasks"][0]["seeds"][2] += 1
+        (root / "eval_inputs.json").write_text(json.dumps(table))
+        assert read_run_inputs(file, m) is None
+    entries = {
+        "source": [0, -1],
+        "agent": [0, -1],
+        "seed": [9, -1],
+        "online": [False, False],
+        "valid": [True, False],
+    }
+    annotate_sources(entries, {"candidates": 1}, None, row, hits=True)
+    assert entries["sources_detail"][0]["seed"] == 9 and entries["sources_detail"][1] is None
+    with pytest.raises(ValueError, match="Negative"):
+        annotate_sources(entries, {"candidates": 2, "online": False}, None, row, hits=False)

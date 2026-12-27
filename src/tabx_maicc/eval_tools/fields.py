@@ -55,3 +55,7 @@ def attack_masks(live, attack_type, attackable, legal, actions):
         "attack_cooldown_blocked": in_range & ~ready,
         "attack_when_available": opportunity & (np.asarray(actions) == move),
     }
+
+
+def context_name(task, online, source, agent):
+    return f"online-{task}-{source + 1}-{agent}" if online else f"offline-{source}-{agent}"
