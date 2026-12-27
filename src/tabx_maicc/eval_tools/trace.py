@@ -25,6 +25,14 @@ def metadata(s):
     e = s.env
     return {
         "schema": SCHEMA,
+        "diagnostics_version": 2,
+        "min_return": float(s.memory.config["min_return"]),
+        "return_weight": float(s.memory.config["return_weight"]),
+        "individual_return_weight": float(s.memory.config["individual_return_weight"]),
+        "n_candidates": int(s.memory.config["n_candidates"]),
+        "query_agents": len(e.allies),
+        "jax_version": e.jax.__version__,
+        "threefry_partitionable": getattr(e.jax.config, "jax_threefry_partitionable", None),
         "unit_keys": e.env.unit_keys,
         "ally_keys": e.allies,
         "enemy_keys": e.enemies,
@@ -55,7 +63,7 @@ def metadata(s):
     }
 
 
-def frame(e, detail):
+def frame(e, detail, model_obs=None):
     state = e.state["state"]
     gm = state["game_manager"]
     units = e.env.unit_keys
@@ -69,7 +77,9 @@ def frame(e, detail):
     if not detail:
         return f
     f["obs_raw"] = np.stack([np.asarray(e.obs[u]) for u in units])
-    f["obs_model"] = preprocess_obs(f["obs_raw"][:10].copy(), e.scaling)
+    f["obs_model"] = (
+        model_obs.copy() if model_obs is not None else preprocess_obs(f["obs_raw"][:10].copy(), e.scaling)
+    )
     f["world_state"] = np.asarray(e.obs["world_state"])
     f["relative_xy"] = np.asarray(gm.distance_matrix).reshape(20, 20, 2)
     f["avail_actions"] = np.stack([np.asarray(e.avail[u], bool) for u in units])
@@ -103,7 +113,7 @@ def before_step(s, actions, batch):
     e = s.env
     if not batch.native:
         return
-    s.before = frame(e, s.detail)
+    s.before = frame(e, s.detail, s.ep.obs[-1])
     s.actual = np.array([int(actions[u]) for u in e.env.unit_keys], np.int32)
     if s.t == 0:
         s.initial = unit(s.before, "unit_id").tolist()

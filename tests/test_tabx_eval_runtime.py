@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from types import SimpleNamespace
 
 import h5py
@@ -190,9 +191,11 @@ def test_first_difference(tmp_path):
         }
 
 
-@pytest.mark.skipif(not os.environ.get("TABX_TEST_TASK_BANK"), reason="Requires pinned TABX bank")
-def test_real_tabx(tmp_path):
+def make_real_traces(tmp_path_factory):
+    if not os.environ.get("TABX_TEST_TASK_BANK"):
+        pytest.skip("Requires pinned TABX bank")
     pytest.importorskip("jax")
+    tmp_path = tmp_path_factory.mktemp("real-tabx")
     plan = {
         "tabx_revision": REVISION,
         "physics": "default",
@@ -212,8 +215,15 @@ def test_real_tabx(tmp_path):
             assert verify(a) and verify(b)
             assert compare(a, b)["actions"] is None
             assert step_view(a, 0, 2)["step"] == 1
+    return root, plan, rows
+
+
+def test_real_tabx(tmp_path, real_traces):
+    original, plan, rows = real_traces
+    root = tmp_path / "copy"
+    shutil.copytree(original, root)
     with h5py.File(root / rows[0]["trace_path"], "r+") as h:
-        h["decisions/actions"][0, 0] = 99
+        h["frames/obs_model"][0, 0, 0] += 0.25
     opts = dict(options(SimpleNamespace(trace_level="full"), plan), seed_mode="custom")
     with Writer(root, plan, opts, resume=True) as writer:
         assert list(writer.completed) == ["657"]
@@ -349,3 +359,21 @@ def test_attack_opportunities():
     assert old["attack_select_rate"] is None and old["attack_covered_episodes"] == 1
     with pytest.raises(ValueError):
         attack_summary([row(1, 0, 2)])
+
+
+def test_restore_incompatible_prng(tmp_path, real_traces, monkeypatch):
+    from src.tabx_maicc.eval_tools import trace_checks
+
+    original, plan, rows = real_traces
+    root = tmp_path / "copy"
+    shutil.copytree(original, root)
+
+    def incompatible(*args):
+        raise trace_checks.PRNGCompatibilityError("incompatible runtime")
+
+    monkeypatch.setattr(trace_checks, "verify_keys", incompatible)
+    opts = dict(options(SimpleNamespace(trace_level="full"), plan), seed_mode="custom")
+    with pytest.raises(trace_checks.PRNGCompatibilityError, match="task=130"):
+        Writer(root, plan, opts, resume=True)
+    assert not (root / "incomplete").exists()
+    assert (root / rows[0]["trace_path"]).is_file()

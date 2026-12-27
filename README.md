@@ -151,7 +151,10 @@ at episode one. The launcher defaults to full traces. The lower-level module
 defaults to summary. Use `--trace-tasks 130 --trace-episodes 1 2 20` to limit
 detail without reducing the evaluated set, or `--trace-level summary` to
 omit HDF5 output. Check the stage and retrieval CSVs alongside the original
-metrics and combat reports.
+metrics and combat reports. The attack selection rate divides attacks by the
+total opportunities across covered episodes. An opportunity requires an active
+non-healer with a target in range and an available attack before the action.
+The rate is blank if any episode lacks these counts or there are no opportunities.
 
 ```bash
 replay=(python -m src.tabx_maicc.eval_tools.replay --run "$OUT" --task 130 --episode 1)
@@ -162,6 +165,9 @@ replay=(python -m src.tabx_maicc.eval_tools.replay --run "$OUT" --task 130 --epi
 ```
 
 Use `--file episode.h5` for standalone inspection. Steps start at one.
+`--verify` reports which checks ran. Without JAX it skips key reconstruction.
+Standalone traces may lack the source table, context database or legacy score weights.
+New runs include `source_columns.json` to map compact agent indices back to the original columns.
 The optional `--verify-env` requires JAX and the pinned TABX checkout.
 The per-run `eval_inputs.json` maps offline source indices to episode keys,
 and `contexts.h5` stores the actual agent histories. Online source indices

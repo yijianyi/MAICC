@@ -15,7 +15,7 @@ def reward_mode(record, expected=None, field="tabx_reward", *, source="record"):
     def mapping(parent, key, path):
         obj = parent.get(key, {})
         if not isinstance(obj, dict):
-            raise ValueError(f"{source}: {path} must be an object")
+            raise ValueError(f"{source}: {path} must be an object")  # noqa: TRY004
         return obj
 
     identity = mapping(record, field, field)

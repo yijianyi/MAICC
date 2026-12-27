@@ -13,6 +13,7 @@ from .fields import fill_value
 from .options import selected
 from .replay import verify
 from .trace import SCHEMA, metadata
+from .trace_checks import PRNGCompatibilityError, expected_keys
 
 
 def publish(path, data):
@@ -36,7 +37,7 @@ def columns(group, rows):
         )
 
 
-def write_episode(path, meta, frames, steps, events, contexts, shard):
+def write_episode(path, meta, frames, steps, events, contexts, shard, inputs=None, keys=None):
     import h5py
 
     start = perf_counter()
@@ -91,10 +92,18 @@ def write_episode(path, meta, frames, steps, events, contexts, shard):
         for k, v in h["transitions/info"].items():
             if k.endswith("reward") or k in ("alive_fraction", "hp_fraction", "deaths"):
                 parts[k] = v
+    read_start = perf_counter()
     with h5py.File(tmp) as h, h5py.File(shard) as db:
-        verify(h, meta["row"], db)
+        verify(h, meta["row"], db, inputs=inputs, keys=keys, check_keys="required")
+    read_seconds = perf_counter() - read_start
     tmp.replace(path)
-    return perf_counter() - start, path.stat().st_size, shard.stat().st_size - previous, len(contexts)
+    return (
+        perf_counter() - start,
+        path.stat().st_size,
+        shard.stat().st_size - previous,
+        len(contexts),
+        read_seconds,
+    )
 
 
 class Writer:
@@ -102,6 +111,12 @@ class Writer:
         self.dir = directory
         self.root = root or directory
         self.opts = opts
+        self.key_seconds = self.read_seconds = 0.0
+        source = self.root / "eval_inputs.json"
+        self.inputs = json.loads(source.read_text()) if source.is_file() else {"protocol": protocol}
+        columns_path = self.root / "source_columns.json"
+        if columns_path.exists():
+            self.inputs["source_columns"] = json.loads(columns_path.read_text())
         self.protocol = protocol
         self.completed = {}
         self.pending = deque()
@@ -117,6 +132,8 @@ class Writer:
                 try:
                     self.completed[task] = self.restore(case)
                     continue
+                except PRNGCompatibilityError:
+                    raise
                 except (ValueError, KeyError, OSError, IndexError, TypeError, RuntimeError) as exc:
                     print(f"Rebuilding task {task}: {exc}")
             if resume:
@@ -174,7 +191,8 @@ class Writer:
     def check(self, drain=False):
         while self.pending and (drain or len(self.pending) >= 2 or self.pending[0].done()):
             start = perf_counter()
-            elapsed, size, extra, n = self.pending.popleft().result()
+            elapsed, size, extra, n, read_seconds = self.pending.popleft().result()
+            self.read_seconds += read_seconds
             self.wait += perf_counter() - start
             self.elapsed += elapsed
             self.size += size
@@ -184,6 +202,8 @@ class Writer:
     def performance(self):
         return {
             "writer_seconds": self.elapsed,
+            "trace_verify_seconds": self.read_seconds,
+            "key_reconstruction_seconds": self.key_seconds,
             "queue_wait_seconds": self.wait,
             "trace_bytes": self.size,
             "context_bytes": self.context_bytes,
@@ -201,6 +221,9 @@ class Writer:
         rel = f"traces/task-{s.task}/ep-{s.number:03d}-seed-{s.seed}.h5"
         row["trace_path"] = rel
         meta = dict(metadata(s), row=row, run_id=self.dir.name)
+        start = perf_counter()
+        keys = expected_keys(meta)
+        self.key_seconds += perf_counter() - start
         self.pending.append(
             self.pool.submit(
                 write_episode,
@@ -211,6 +234,8 @@ class Writer:
                 s.events,
                 s.contexts,
                 self.folder(s.task) / "contexts.h5",
+                self.inputs,
+                keys,
             )
         )
 
@@ -251,7 +276,9 @@ class Writer:
         self.completed[s.task] = result
 
     def validate_rows(self, rows):
-        from .report import POSITIVE_ALIVE, check_combat
+        from .report import POSITIVE_ALIVE, attack_summary, check_combat
+
+        attack_summary(rows)
 
         for row in rows:
             if row["action_mode"] != self.opts["action_mode"] or row["seed_mode"] != self.opts["seed_mode"]:
@@ -294,7 +321,9 @@ class Writer:
                 if result["contexts"] != str(shard.relative_to(self.dir)):
                     raise ValueError("Wrong context shard")
                 with h5py.File(self.dir / path) as h, h5py.File(shard) as db:
-                    verify(h, r, db)
+                    start = perf_counter()
+                    verify(h, r, db, inputs=self.inputs, check_keys="required")
+                    self.read_seconds += perf_counter() - start
         frames = sum(entry["frames"] for entry in result["traces"])
         files = sum(entry["selected"] for entry in result["traces"])
         if result.get("frames", frames) != frames or result.get("files", files) != files:

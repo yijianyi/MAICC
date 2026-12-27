@@ -1,4 +1,4 @@
-"""Read portable TABX traces with NumPy and h5py. JAX is optional for --verify-env."""
+"""Read portable TABX traces with NumPy and h5py. Key reconstruction and --verify-env require JAX."""
 
 import argparse
 import json
@@ -6,7 +6,22 @@ from pathlib import Path
 
 import numpy as np
 
-from .sources import annotate_sources, describe_source as describe_source, read_run_inputs
+from . import trace_checks as checks
+from .fields import context_name
+from .sources import annotate_sources, describe_source, read_run_inputs
+
+__all__ = [
+    "compare",
+    "decode",
+    "describe_source",
+    "locate",
+    "main",
+    "meta",
+    "read_run_inputs",
+    "step_view",
+    "verify",
+    "verify_env",
+]
 
 _UNSET = object()
 
@@ -20,8 +35,33 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def verify(h, row=None, db=None):
+def verify(h, row=None, db=None, *, inputs=None, check_keys="auto", coverage=None, keys=None):
+    if check_keys not in ("auto", "required"):
+        raise ValueError("Unknown key check policy")
     m = meta(h)
+    r = m["row"]
+    status = {} if coverage is None else coverage
+    try:
+        _verify(h, m, row, db, inputs, status)
+        try:
+            checks.verify_keys(h, m, keys)
+        except ModuleNotFoundError as exc:
+            if exc.name != "jax" or check_keys == "required":
+                raise
+            status["rng_values"] = "skipped_no_jax"
+        else:
+            status["rng_values"] = "checked"
+            status["prng_settings"] = "recorded" if "threefry_partitionable" in m else "local_defaults"
+    except checks.PRNGCompatibilityError as exc:
+        raise checks.PRNGCompatibilityError(
+            f"task={r['task']} task_episode={r['task_episode']} seed={r['seed']}: {exc}"
+        ) from exc
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f"task={r['task']} task_episode={r['task_episode']} seed={r['seed']}: {exc}") from exc
+    return True
+
+
+def _verify(h, m, row, db, inputs, status):
     r = m["row"]
     require(
         h.attrs["schema"] == m["schema"] == "tabx-eval-trace-v1" and (row is None or row == r),
@@ -29,8 +69,14 @@ def verify(h, row=None, db=None):
     )
     n = r["episode_length"]
     require(0 < n <= m["episode_limit"] <= 512, "Invalid length")
+    width = len(m["reset_key"])
+    shapes = {"rng/step_key": (n, width), "rng/enemy_keys": (n, len(m["enemy_keys"]), width)}
+    if "rng/reset_key" in h or m.get("diagnostics_version", 1) >= 2:
+        shapes["rng/reset_key"] = (width,)
+    for path, shape in shapes.items():
+        require(path in h and h[path].shape == shape and h[path].dtype == np.uint32, f"Invalid {path}")
     if "rng/reset_key" in h:
-        require(np.array_equal(h["rng/reset_key"][:], m["reset_key"]), "Invalid reset key")
+        checks.same("rng/reset_key", h["rng/reset_key"][:], m["reset_key"], exact=True)
 
     def check(name, obj):
         if (
@@ -69,12 +115,36 @@ def verify(h, row=None, db=None):
     actions = h["decisions/actions"][:]
     active = h["decisions/active"][:]
     require(
-        actions.shape == active.shape == (n, 20)
+        active.dtype.kind == "b"
+        and actions.dtype.kind in "iu"
+        and actions.shape == active.shape == (n, 20)
         and ((0 <= actions) & (actions < 8)).all()
         and (actions[~active] == 7).all(),
         "Invalid actions",
     )
     valid = active[:, :10]
+    cfg = checks.resolve_score_config(m, inputs)
+    checks.verify_obs(h, m, n)
+    checks.verify_decisions(h, m, active, actions)
+    checks.verify_query_rtg(h, m, valid)
+    require(int(valid.sum()) == r["queries"], "Query count mismatch")
+    checks.same("retrieval/query/valid", h["retrieval/query/valid"][:], valid, exact=True)
+    hit_count = 0
+    if "retrieval/hits" in h:
+        v = h["retrieval/hits/valid"][:]
+        require(v.dtype.kind == "b" and v.shape == (*valid.shape, m["k"]), "Invalid hit mask")
+        hit_count = int(v.sum())
+        require(not v[~valid].any(), "Hits on inactive queries")
+    require(hit_count == r["valid_hits"] == r["online_hits"] + r["offline_hits"], "Hit count mismatch")
+    require(
+        r["requested_slots"] == m["k"] * r["queries"] == hit_count + r["padding"], "Invalid retrieval counts"
+    )
+    seen = checks.verify_candidate_blocks(h, m, valid, cfg, inputs)
+    status["score_weights"] = ("checked" if cfg else "unavailable") if seen else "not_applicable"
+    status["source_table"] = (
+        ("checked" if inputs and "episodes" in inputs else "unavailable") if seen else "not_applicable"
+    )
+    status["contexts"] = ("checked" if db is not None else "unavailable") if hit_count else "not_applicable"
     ally = h["decisions/ally"]
     require(np.array_equal(valid, ally["decision_valid"][:]), "Invalid active mask")
     if valid.any():
@@ -174,7 +244,7 @@ def verify(h, row=None, db=None):
                 "Invalid context reference",
             )
             if db is not None:
-                name = f"online-{r['task']}-{src + 1}-{agent}" if on else f"offline-{src}-{agent}"
+                name = context_name(r["task"], on, src, agent)
                 require(
                     name in db
                     and all(
@@ -376,7 +446,9 @@ def locate(root, task, episode):
     return path, row, [(r.get("task_episode", n), r["seed"]) for n, r in enumerate(rows[:episode], 1)]
 
 
-def verify_env(h):
+def verify_env(h, *, keys_checked=False):
+    if not keys_checked:
+        checks.verify_keys(h, meta(h))
     import subprocess
 
     import jax
@@ -545,16 +617,26 @@ def main():
         elif args.step is not None:
             show(step_view(h, args.step - 1, i or 0, args.candidates, inputs=inputs))
         if args.verify or args.verify_env:
-            if args.run and m["row"]["valid_hits"]:
-                db = path.parents[2] / "contexts.h5"
-                require(db.exists(), "Missing contexts.h5")
-                with h5py.File(db) as contexts:
-                    verify(h, row, contexts)
-            else:
-                verify(h)
+            from contextlib import nullcontext
+
+            status = {}
+            db = path.parents[2] / "contexts.h5" if args.run else None
+            with h5py.File(db) if db and db.exists() else nullcontext() as contexts:
+                verify(
+                    h,
+                    row if args.run else None,
+                    contexts,
+                    inputs=inputs,
+                    coverage=status,
+                    check_keys="required" if args.verify_env else "auto",
+                )
             if args.verify_env:
-                verify_env(h)
-            print("验证通过")
+                verify_env(h, keys_checked=True)
+                status["environment"] = "checked"
+            show(status)
+            print(
+                "可用数据验证通过" if {"unavailable", "skipped_no_jax"} & set(status.values()) else "验证通过"
+            )
 
 
 if __name__ == "__main__":

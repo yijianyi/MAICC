@@ -139,7 +139,7 @@ def test_plan_only_needs_no_runtime_or_server_files(tmp_path, monkeypatch):
 
 
 def test_run_ownership_and_sources(tmp_path):
-    from src.tabx_maicc.eval_tools.replay import read_run_inputs, describe_source
+    from src.tabx_maicc.eval_tools.replay import describe_source, read_run_inputs
     from src.tabx_maicc.eval_tools.sources import annotate_sources
 
     row = {"task": "130", "task_episode": 3, "seed": 102}
