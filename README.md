@@ -36,6 +36,8 @@ bash sc2v2_train.sh
 
 ## TABX MAICC
 
+See [TABX DAgger](TABX_DAGGER.md) for DT-only fine-tuning with frozen High MAPPO experts.
+
 The TABX entry point uses the original MAICC CEM/DEM and DT objectives with
 TABX env-centric records and the pinned TABX submodule for rollouts. The first-round
 [configuration](src/config/algs/MAICC_TABX.yaml) uses width 64, eight layers,

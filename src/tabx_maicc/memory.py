@@ -136,7 +136,8 @@ class Memory:
         scores = (individual[0, :-1] * episode.alive[:-1]).sum(axis=0)
         self.online.append((episode, keys[0], scores))
 
-    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None):
+    def retrieve(self, queries, embeddings, metrics, online_limit=0, rng=None, latency=None, exclude_self=None,
+                 observer=None):
         k = self.config["k"]
         exclude_self = self.config.get("exclude_query_episode") if exclude_self is None else exclude_self
         all_contexts = []
@@ -221,6 +222,11 @@ class Memory:
                 order_rng = rng if query.order_seed is None else np.random.default_rng(query.order_seed)
                 order = order_rng.permutation(len(entries))
                 entries = [entries[i] for i in order]
+            if observer is not None:
+                selected = sources[ids[hits]].tolist() if len(hits) else []
+                if query.source >= 0:
+                    selected = [selected[i] for i in order]
+                observer.record(query, bool(online), selected)
             all_contexts.append(entries)
         if latency:
             latency.add("faiss_retrieval", sum(latency.samples["faiss_query"][faiss_start:]))
