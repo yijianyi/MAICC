@@ -5,8 +5,10 @@
     python tools/tabx_action_stats.py --train-records "$SPLIT/train" --tasks 130 --output pilot
 
 Only one task is held in memory. Output is a self-contained report.html and CSV
-tables. Mixed pools live decisions, not the two tiers' percentages. All steps and
-slots in the tables are one-based. No model, simulator, GPU or network is needed.
+tables. conditional.csv counts live agents, joint_conditional.csv counts team
+steps. joint_distribution.csv and joint_groups.csv list observed action tuples
+(slots 1..10, '-' = inactive). Steps are one-based. Mixed pools raw counts.
+No model, simulator, GPU or network is needed.
 """
 
 import argparse
@@ -225,20 +227,60 @@ def entropy(p):
 
 
 @dataclass
-class Conditional:
-    """All rates are weighted by decisions, including when pooling tasks."""
+class Information:
+    """Add sufficient statistics, never averages of task-level summaries."""
 
     total: int = 0
+    covered: int = 0
+    bits: float = 0
+    effective: float = 0
+    mi: float = 0
+    both: int = 0
+
+    def record(self, counts, weights, sources=None):
+        """One or many covered histograms. sources[..., z, a] splits the SAME counts by tier."""
+        n = counts.sum(axis=-1)
+        h = entropy(counts / n[..., None])
+        self.covered += int(np.sum(weights))
+        self.bits += float(np.sum(weights * h))
+        self.effective += float(np.sum(weights * np.exp2(h)))
+        if sources is not None:
+            # The tier-specific min-count filters must not be applied here.
+            # A one-source group contributes exactly zero MI. Keep its weight
+            # in the full estimate and also report a shared-support estimate.
+            sizes = sources.sum(axis=-1)
+            shared = (sizes > 0).all(axis=-1)
+            within = entropy(sources / np.maximum(sizes[..., None], 1))
+            given = (within * sizes).sum(axis=-1) / n
+            self.mi += float(np.sum(weights * shared * np.maximum(h - given, 0)))
+            self.both += int(np.sum(weights * shared))
+
+    def summary(self):
+        h = ratio(self.bits, self.covered)
+        return {
+            "total": self.total,
+            "covered": self.covered,
+            "coverage": ratio(self.covered, self.total),
+            "entropy_bits": h,
+            "mean_effective_actions": ratio(self.effective, self.covered),  # E_x[2^H(A|x)]
+            "perplexity": None if h is None else 2**h,  # 2^H(A|X)
+            "entropy_given_source_bits": ratio(max(0.0, self.bits - self.mi), self.covered),
+            "source_mi_bits": ratio(self.mi, self.covered),
+            "both_sources": self.both,
+            "source_mi_overlap_bits": ratio(self.mi, self.both),
+        }
+
+
+@dataclass
+class Conditional(Information):
     repeated: int = 0
     conflicting: int = 0
-    covered: int = 0
     dominant: int = 0
     two: int = 0
     first: float = 0
     second: float = 0
-    bits: float = 0
 
-    def add(self, counts, minimum, *, neighbors=False):
+    def add(self, counts, minimum, *, neighbors=False, sources=None):
         sizes = counts.sum(axis=1)
         if not neighbors:
             self.total += int(sizes.sum())
@@ -252,27 +294,57 @@ class Conditional:
         w = np.ones_like(n) if neighbors else n
         ordered = np.sort(h, axis=1)
         a, b = ordered[:, -1], ordered[:, -2]
-        self.covered += int(w.sum())
+        self.record(h, w, None if sources is None else sources[keep])
         self.first += float(w @ (a / n))
         self.second += float(w @ (b / n))
-        self.bits += float(w @ entropy(h / n[:, None]))
         self.dominant += int(w[5 * a >= 4 * n].sum())
         self.two += int(w[(10 * b >= 3 * n) & (5 * (a + b) >= 4 * n)].sum())
 
     def summary(self, knn):
+        info = super().summary()
+        # Preserve the original column order in conditional.csv.
         return {
-            "total": self.total,
-            "covered": self.covered,
-            "coverage": ratio(self.covered, self.total),
+            "total": info.pop("total"),
+            "covered": info.pop("covered"),
+            "coverage": info.pop("coverage"),
             "repeated": None if knn else self.repeated,
             "conflicting": None if knn else self.conflicting,
             "conflict_rate": None if knn else ratio(self.conflicting, self.repeated),
             "mean_p1": ratio(self.first, self.covered),
             "mean_p2": ratio(self.second, self.covered),
-            "entropy_bits": ratio(self.bits, self.covered),
+            "entropy_bits": info.pop("entropy_bits"),
             "dominant": ratio(self.dominant, self.covered),
             "two_candidates": ratio(self.two, self.covered),
+            **info,
         }
+
+
+@dataclass
+class Joint(Information):
+    independent_mass: float = 0
+
+    def add(self, patterns, counts, minimum, sources=None):
+        """Count only observed tuples. Never construct the Cartesian product."""
+        n = int(counts.sum())
+        if n < minimum:
+            return
+        self.record(counts, n, sources)
+        keep = counts > 0
+        # Under independent draws from these same within-group marginals,
+        # what probability would fall on a tuple seen in this tier/group?
+        # Shift by 1 so inactive slots are valid bins (constant within a group).
+        mass = 1.0
+        if keep.sum() > 1:
+            slots, weights = patterns[keep] + 1, counts[keep]
+            probs = np.ones(len(slots))
+            for column in slots.T:
+                probs *= np.bincount(column, weights=weights)[column] / n
+            mass = min(1.0, float(probs.sum()))
+        self.independent_mass += n * mass
+        return mass
+
+    def summary(self):
+        return {**super().summary(), "independent_support_mass": ratio(self.independent_mass, self.covered)}
 
 
 class Stats:
@@ -283,16 +355,18 @@ class Stats:
         self.pairs = np.zeros(4, dtype=np.int64)  # Matched, disagreeing, same with RTG
         modes = CONDITIONS + (("knn",) if k else ())
         self.conditional = {mode: [Conditional() for _ in TIERS] for mode in modes}
+        self.joint = {mode: [Joint() for _ in TIERS] for mode in CONDITIONS}
 
     def merge(self, other):
         self.episodes += other.episodes
         self.missing_masks += other.missing_masks
         self.counts += other.counts
         self.pairs += other.pairs
-        for mode, groups in self.conditional.items():
-            for target, source in zip(groups, other.conditional[mode]):
-                for key, value in vars(source).items():
-                    setattr(target, key, getattr(target, key) + value)
+        for dest, src in ((self.conditional, other.conditional), (self.joint, other.joint)):
+            for mode, groups in dest.items():
+                for target, source in zip(groups, src[mode]):
+                    for key, value in vars(source).items():
+                        setattr(target, key, getattr(target, key) + value)
 
     def summary(self):
         dist = []
@@ -319,6 +393,7 @@ class Stats:
             "pairs": self.pairs.tolist(),
             "missing_masks": self.missing_masks,
             "conditions": {m: [c.summary(m == "knn") for c in rows] for m, rows in self.conditional.items()},
+            "joint": {m: [c.summary() for c in rows] for m, rows in self.joint.items()},
         }
 
 
@@ -355,9 +430,15 @@ def neighbors(metrics, eligible, x, ids, actions, scale, k, rng):
                 d[:, left] = np.where(closer, d[:, left], np.inf)
                 d[:, right] = np.where(closer, np.inf, d[:, right])
             nearest = np.argpartition(d, k - 1, axis=1)[:, :k]
-            counts = np.zeros((len(d), N), dtype=np.int64)
-            np.add.at(counts, (np.arange(len(d))[:, None], labels[nearest]), 1)
-            group.add(counts, k, neighbors=True)
+            rows = np.arange(len(d))[:, None]
+            if i == 2:
+                sources = np.zeros((len(d), 2, N), dtype=np.int64)
+                np.add.at(sources, (rows, tier[pos][nearest], labels[nearest]), 1)
+                group.add(sources.sum(axis=1), k, neighbors=True, sources=sources)
+            else:
+                counts = np.zeros((len(d), N), dtype=np.int64)
+                np.add.at(counts, (rows, labels[nearest]), 1)
+                group.add(counts, k, neighbors=True)
 
 
 def group_ids(*columns):
@@ -367,7 +448,91 @@ def group_ids(*columns):
     return np.unique(keys, return_inverse=True)[1].reshape(-1)
 
 
-def analyze(task, seeds, episodes, scale, args, steps_writer):
+# A reversible base-9 code for 10 ordered slots. 0 is an empty team, not IDLE.
+SLOT_WEIGHTS = (N + 1) ** np.arange(SLOTS - 1, -1, -1, dtype=np.int64)
+JOINT_FIELDS = ("actions", "half", "high", "mixed", "p_half", "p_high", "p_mixed")
+
+
+def joint_histogram(codes, tiers):
+    unique, inverse = np.unique(codes, return_inverse=True)
+    patterns = unique[:, None] // SLOT_WEIGHTS % (N + 1) - 1
+    counts = np.bincount(2 * inverse + tiers, minlength=2 * len(unique)).reshape(-1, 2).T
+    return patterns, counts
+
+
+def write_joint(writer, key, patterns, counts):
+    """Export the full histogram, retaining only its leading patterns for HTML."""
+    half, high = counts.sum(axis=1).tolist()
+    mixed = counts.sum(axis=0)
+    order = np.argsort(-mixed, kind="stable")
+    for i in order:
+        actions = "|".join(ACTIONS[a] if a >= 0 else "-" for a in patterns[i])
+        x, y = counts[:, i].tolist()
+        writer.writerow([*key, actions, x, y, x + y, ratio(x, half), ratio(y, high), ratio(x + y, half + high)])
+    top = order[:8]
+    return {
+        "n": half + high,
+        "totals": [half, high],
+        "unique": len(order),
+        "patterns": patterns[top].tolist(),
+        "counts": counts[:, top].tolist(),
+    }
+
+
+class JointRecorder:
+    """Apply exact conditions to the whole team, with one vote per nonempty step."""
+
+    def __init__(self, task, seeds, actions, stats, minimum, distribution_writer, groups_writer):
+        self.task, self.seeds = task, seeds
+        self.metrics, self.minimum, self.writer = stats.joint, minimum, groups_writer
+        self.codes = (actions + 1) @ SLOT_WEIGHTS
+        self.past = np.zeros((2, len(actions)), dtype=np.int64)
+        self.examples = {mode: [] for mode in CONDITIONS}
+        self.distribution = {}
+        for period, codes in (("all", self.codes), ("opening", self.codes[:, :1])):
+            ids, steps = np.nonzero(codes)
+            patterns, counts = joint_histogram(codes[ids, steps], ids % 2)
+            self.distribution[period] = write_joint(distribution_writer, [task, period], patterns, counts)
+            if period == "all":
+                for groups in self.metrics.values():
+                    for metric, n in zip(groups, (*counts.sum(axis=1), len(ids))):
+                        metric.total = int(n)
+
+    def step(self, t, slot_obs, rtg):
+        # slot_obs contains -1 for inactive slots. A single team prefix preserves
+        # earlier actions of teammates who have since died or left the team.
+        codes = self.codes[:, t]
+        live = codes != 0
+        obs = group_ids(slot_obs)
+        history = group_ids(self.past[0], obs)
+        with_rtg = group_ids(self.past[1], obs, rtg)
+        self.past[0] = group_ids(history, codes)
+        self.past[1] = group_ids(with_rtg, codes)
+        for mode, groups in zip(CONDITIONS, (obs, history, with_rtg)):
+            sizes = np.bincount(groups, minlength=len(groups))
+            # Zero-action rows have a distinct all-inactive observation key.
+            selected = np.flatnonzero(live & (sizes[groups] >= self.minimum))
+            if not len(selected):
+                continue
+            ordered = selected[np.argsort(groups[selected], kind="stable")]
+            for ids in np.split(ordered, np.flatnonzero(np.diff(groups[ordered])) + 1):
+                patterns, counts = joint_histogram(codes[ids], ids % 2)
+                half, high, mixed = self.metrics[mode]
+                half.add(patterns, counts[0], self.minimum)
+                high.add(patterns, counts[1], self.minimum)
+                mass = mixed.add(patterns, counts.sum(axis=0), self.minimum, counts)
+                group = int(groups[ids[0]]) + 1
+                seed = self.seeds[ids[0] // 2]
+                key = [self.task, mode, t + 1, group, seed]
+                sample = write_joint(self.writer, key, patterns, counts)
+                if len(patterns) > 1:
+                    cases = self.examples[mode]
+                    cases.append({**sample, "step": t + 1, "group": group, "seed": seed, "mass": mass})
+                    cases.sort(key=lambda r: -r["n"])
+                    del cases[5:]
+
+
+def analyze(task, seeds, episodes, scale, args, steps_writer, distribution_writer, groups_writer):
     stats = Stats(args.neighbors)
     size = stats.episodes = len(episodes)
     length = max(len(ep.actions) for ep in episodes)
@@ -386,13 +551,16 @@ def analyze(task, seeds, episodes, scale, args, steps_writer):
     # A prefix ID includes the last decision time, group and action. Build the
     # current groups before advancing the prefixes so no target leaks into its key.
     past = np.zeros((2, size, SLOTS), dtype=np.int64)
+    team = JointRecorder(task, seeds, a, stats, args.min_count, distribution_writer, groups_writer)
     examples = {mode: [] for mode in CONDITIONS}
     for t in range(length):
+        slot_obs = np.full((size, SLOTS), -1, dtype=np.int64)
         for slot in np.flatnonzero((a[:, t] >= 0).any(axis=0)):
             ids = np.flatnonzero(a[:, t, slot] >= 0)
             labels, masks = a[ids, t, slot], legal[ids, t, slot]
             x = np.stack([episodes[i].obs[episodes[i].row[t, slot]] for i in ids])
             obs_id = group_ids(group_ids(x), masks)
+            slot_obs[ids, slot] = obs_id
             history = group_ids(past[0, ids, slot], obs_id)
             with_rtg = group_ids(past[1, ids, slot], obs_id, rtg[ids, t])
             past[:, ids, slot] = (t * size + np.stack([history, with_rtg]) + 1) * N + labels
@@ -401,8 +569,10 @@ def analyze(task, seeds, episodes, scale, args, steps_writer):
                 bins = (groups * 2 + ids % 2) * N + labels
                 h = np.bincount(bins, minlength=(groups.max() + 1) * 2 * N).reshape(-1, 2, N)
                 pool = h.sum(axis=1)
-                for acc, counts in zip(stats.conditional[mode], (h[:, 0], h[:, 1], pool)):
-                    acc.add(counts, args.min_count)
+                half, high, mixed = stats.conditional[mode]
+                half.add(h[:, 0], args.min_count)
+                high.add(h[:, 1], args.min_count)
+                mixed.add(pool, args.min_count, sources=h)
                 if mode != "obs":
                     z = np.full(size, -1, dtype=int)
                     z[ids] = groups
@@ -436,8 +606,11 @@ def analyze(task, seeds, episodes, scale, args, steps_writer):
             stats.counts += counts
             stats.pairs += pair_counts
             steps_writer.writerow([task, t + 1, slot + 1, *pair_counts, *counts.ravel(), *counts.sum(axis=0)])
+        team.step(t, slot_obs, rtg[:, t])
     result = stats.summary()
     result["examples"] = examples
+    result["joint_distribution"] = team.distribution
+    result["joint_examples"] = team.examples
     return stats, result
 
 
@@ -468,6 +641,16 @@ def export(folder, data, args, reward_mode):
             [task, mode, tier, *row.values()]
             for task, d in data.items()
             for mode, groups in d["conditions"].items()
+            for tier, row in zip(TIERS, groups)
+        ),
+    )
+    table(
+        "joint_conditional.csv",
+        ["task", "condition", "tier", *Joint().summary()],
+        (
+            [task, mode, tier, *row.values()]
+            for task, d in data.items()
+            for mode, groups in d["joint"].items()
             for tier, row in zip(TIERS, groups)
         ),
     )
@@ -519,15 +702,24 @@ def run(args, folder):
         flush=True,
     )
     total, results = Stats(args.neighbors), {}
-    with (folder / "slot_step.csv").open("w", encoding="utf-8", newline="") as f:
+    with (
+        (folder / "slot_step.csv").open("w", encoding="utf-8", newline="") as f,
+        (folder / "joint_distribution.csv").open("w", encoding="utf-8", newline="") as dist,
+        (folder / "joint_groups.csv").open("w", encoding="utf-8", newline="") as groups,
+    ):
         writer = csv.writer(f)
+        distribution_writer, groups_writer = csv.writer(dist), csv.writer(groups)
+        distribution_writer.writerow(["task", "period", *JOINT_FIELDS])
+        groups_writer.writerow(["task", "condition", "step", "group", "example_seed", *JOINT_FIELDS])
         writer.writerow(
             ["task", "step", "slot", *PAIR_FIELDS, *(f"{tier}_{a}" for tier in TIERS for a in ACTIONS)]
         )
         for idx, task in enumerate(sorted(tasks, key=int), 1):
             print(f"[{idx}/{len(tasks)}] Task {task}, {len(tasks[task])} shards", flush=True)
             seeds, episodes = read_task(task, tasks[task], split, limit)
-            stats, results[task] = analyze(task, seeds, episodes, scale, args, writer)
+            stats, results[task] = analyze(
+                task, seeds, episodes, scale, args, writer, distribution_writer, groups_writer
+            )
             del episodes
             total.merge(stats)
             print(f"  {len(seeds):,} seed pairs, {stats.counts.sum():,} live labels", flush=True)
@@ -542,6 +734,16 @@ def run(args, folder):
     print(f"Total: {total.episodes:,} episodes, {total.counts.sum():,} live labels")
     for row in results["all"]["distribution"]:
         print(f"{row['tier']:>5}: " + "  ".join(f"{a} {p:.2%}" for a, p in zip(ACTIONS, row["probs"])))
+    for level in ("conditions", "joint"):
+        print(f"Exact history ({level}):")
+        for tier, row in zip(TIERS, results["all"][level]["history"]):
+            detail = "no covered samples"
+            if row["covered"]:
+                detail = (
+                    f"H={row['entropy_bits']:.5f} bits, mean N_eff={row['mean_effective_actions']:.4f}, "
+                    f"source MI={row['source_mi_bits']:.5f} bits"
+                )
+            print(f"  {tier:>5}  {row['covered']:,}/{row['total']:,}  {detail}")
 
 
 def main():
@@ -553,7 +755,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
     parser.add_argument("--tasks", nargs="+", help="Task IDs, default: all training tasks")
     parser.add_argument("--expect-tasks", type=int, help="Check how many selected tasks were found")
-    parser.add_argument("--min-count", type=int, default=20, help="Minimum exact group support (default 20)")
+    parser.add_argument(
+        "--min-count",
+        type=int,
+        default=20,
+        help="Min observations per exact agent/team group for each tier or pool (default 20)",
+    )
     parser.add_argument(
         "--neighbors",
         type=int,
@@ -613,32 +820,66 @@ tr:last-child td{border:none}tbody tr:hover{background:#f6f8fb}
 #bars th{text-align:left}#bars td{padding-block:6px}#bars th span{font-weight:400;margin-left:8px}
 .strong{font-weight:700}button{color:#185c9b;background:none;border:0;padding:3px;font:inherit;font-weight:650;text-decoration:underline}
 .note{border-left:3px solid #90a7c0;padding-left:12px;margin-top:14px}
-.muted{color:#64748b}#tasks .track{min-width:118px}
+.muted{color:#64748b}#tasks .track,#patterns .track,#info .track{min-width:118px}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.controls label{display:flex;gap:8px;align-items:center}
+label[hidden]{display:none}select{max-width:100%}
+#info tr:nth-child(4) td{border-top:2px solid #ccd8e5}
+#info .track span,#tasks .track span{width:65px}
+.split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.split>div{padding:14px 16px;background:#f4f7fa;border-radius:8px;font-size:14px}
+.split p{font-size:13px}.split strong{font-size:18px}
+.stack{display:flex;height:10px;background:#e1e8ee;border-radius:3px;overflow:hidden;margin:10px 0}
+.stack i:first-child,.source{background:var(--mix)}.stack i:last-child,.within{background:#7094ad}
+.tuple{display:grid;grid-template-columns:repeat(10,1fr);gap:2px;min-width:346px;text-align:center}
+.tuple span{padding:3px 0}.live{background:#eff3f7;border-radius:3px;color:#274360}
+.varies{background:#e8def7;color:#61399b;font-weight:600}.off{color:#9baab9}
+#patterns td,#patterns th{padding:6px 5px}#patterns th:not(:first-child){text-align:left}
+#patterns th small{letter-spacing:0;font-weight:400;margin-left:6px;font-size:12px}
+#sample{max-width:min(330px,65vw)}
 @media(max-width:700px){
 main{padding:18px 9px}section{padding:14px 10px}h1{font-size:26px}
 th,td{padding:6px 4px;font-size:13px}#bars th:first-child{width:46px}
 #bars th span{display:none}#bars .track{display:block}#bars .track b{height:6px}
+.split{grid-template-columns:1fr;gap:10px}.controls{gap:8px}.controls label{flex-wrap:wrap}
 select,button{font-size:16px;min-height:42px}
 }
 @media print{body{background:white}main{padding:0}section{break-inside:avoid}*{print-color-adjust:exact}}
 </style></head><body><main>
 <header><div><small>MAICC &nbsp; / &nbsp; TABX</small><h1>训练动作分布</h1><p id="scope" aria-live="polite"></p></div>
 <label>统计范围 &nbsp;<select id="task"><option value="all">全部任务</option></select></label></header>
+<section><div class="heading"><h2>相同条件下的动作选择</h2><label>匹配条件 &nbsp;<select id="mode"></select></label></div>
+<p id="method"></p><div class="scroll"><table id="info"></table></div>
+<h3>混合数据中的不确定性来自哪里？</h3>
+<div class="split" id="split" aria-live="polite"></div>
+<p class="note">来源互信息表示知道专家是 Half 还是 High 后，条件熵平均减少了多少。单一专家的来源固定，互信息按定义为 0。覆盖率低时，数值只代表能重复匹配的局面。破折号表示没有样本或该项不适用。</p>
+<details><summary>如何解读这些数值</summary>
+<p>单体按存活且在场的友方单位计数。联合按至少一名友方在场且存活的时间步计数，要求相同的存活槽位和全部对应观测、可用动作。历史匹配保留已退出单位此前的观测与动作。两者各自分组，联合动作的条件更严格。</p>
+<p>Half、High 和混合分别应用样本门槛。混合按原始次数合并。对每个已覆盖的条件组计算动作熵 H 和有效数 2ᴴ，再按组内样本数求均值。有效数衡量分布的集中程度，不能直接当作峰数。CSV 还提供平均熵的指数 perplexity。</p>
+<p>来源互信息 I(A;Z|X) = H(A|X) − H(A|X,Z)。两项使用相同混合样本，组内按实际专家比例加权。只有一个来源的组贡献 0。“共同出现”要求同组两个来源各至少一条。结果来自经验频数，小样本可能高估互信息。</p>
+<p>独立命中率假设各槽位按同组各自的动作频率独立采样，再求命中组内已见联合动作的概率，最后按组大小加权。受样本量限制，未见过的组合也可能合理。这个指标不能直接预测胜率。</p>
+<p>全部任务先在任务内分组，再按覆盖的有效决策或团队步数加权。统计只使用离线行为标签，未纳入训练抽样权重、DAgger 标签、模型输出或检索上下文。步数和槽位从 1 开始。</p></details>
+</section>
+<section><div class="heading"><h2>联合动作分布</h2><div class="controls">
+<label>任务<select id="jointTask"></select></label><label>样本<select id="sample"></select></label>
+</div></div>
+<p id="jointCaption" aria-live="polite"></p><div class="scroll"><table id="patterns"></table></div>
+<p id="jointNote"></p></section>
+<section id="comparison"><div class="heading"><h2>跨任务比较</h2><div class="controls">
+<label>对象<select id="unit"><option value="conditions">单体</option><option value="joint">联合</option></select></label>
+<label>按混合数据排序<select id="rank"><option value="source_mi_bits">来源互信息</option>
+<option value="entropy_bits">条件熵</option><option value="mean_effective_actions">平均有效数</option>
+<option value="two_candidates">双峰候选率</option></select></label></div></div>
+<p id="order"></p><div class="scroll"><table id="tasks"></table></div></section>
 <section><div class="heading"><h2>动作占比</h2><p id="range"></p></div>
 <table id="bars"></table>
 <p id="mix"></p></section>
-<section><div class="heading"><h2>相似决策下的动作选择</h2><label>匹配条件 &nbsp;<select id="mode"></select></label></div>
-<p id="method"></p><div class="scroll"><table id="metrics"></table></div>
+<section><h2>单体动作集中度</h2><p id="singleMethod"></p><div class="scroll"><table id="metrics"></table></div>
 <p class="note">主动作占优指最高频动作占比 ≥ 80%。双峰候选指第二高频动作占比 ≥ 30%，且前两项合计 ≥ 80%。两项指标均按覆盖到的决策数加权，剩余样本可落在两类之外。</p>
-<details><summary>统计方法与适用范围</summary>
-<p>每条记录对应一名在场且存活的友方单位采取的一次动作。混合列合并两组计数后归一化。总览在各任务内分组，再按有效决策数汇总。统计使用原始离线标签，不含训练采样权重、DAgger 标签或模型检索到的上下文。</p>
-<p>每个条件组内，P₁ 和 P₂ 分别是最高和第二高的动作占比。熵以 bit 为单位。条件统计表显示它们在已覆盖决策上的均值。覆盖率低时结果只反映重复出现的局面。破折号表示没有可统计样本。</p>
-<p>各组独立计算覆盖率，覆盖范围可能不同。动作是离散类别，双峰候选用于定位分歧，不能据此推断完整模型输入下的多峰比例。步数和槽位从 1 开始。</p></details>
+<p>这些门槛用于筛查分歧，不能据此推断完整模型输入下的多峰比例。</p>
 </section>
 <section><h2>Half 与 High 的配对分歧</h2><p id="pair"></p>
 <h3 id="exampleTitle"></h3><div class="scroll"><table id="examples"></table></div></section>
-<section id="comparison"><h2>跨任务比较</h2><p id="order"></p>
-<div class="scroll"><table id="tasks"></table></div></section>
 </main>
 <script>
 const {data,min,k,reward}=__DATA__;
@@ -651,7 +892,10 @@ const methods={obs:["当前观测","当前局部观测和可用动作完全相�
   history_rtg:["局部历史 + RTG","在局部历史相同的基础上，逐步匹配训练轨迹的剩余回报（RTG）"]};
 if(k) methods.knn=[k+" 个近邻","从第 33 步起，固定可用动作与过去 3 个动作，按训练预处理后的局部观测计算欧氏距离。排除自身种子，每个其他种子最多取 1 条，需凑齐 "+k+" 个近邻。"];
 const tasks=Object.keys(data).filter(t=>t!=="all");
-for(const t of tasks) el("task").add(new Option("任务 "+t,t));
+for(const t of tasks){
+  el("task").add(new Option("任务 "+t,t));
+  el("jointTask").add(new Option(t,t));
+}
 if(tasks.length===1){el("task").value=tasks[0];el("task").parentElement.hidden=true}
 for(const key in methods) el("mode").add(new Option(methods[key][0],key));
 el("mode").value="history";
@@ -660,10 +904,91 @@ function table(id,heads,rows){
     rows.map(row=>"<tr>"+row.map(v=>"<td>"+v+"</td>").join("")+"</tr>").join("")+"</tbody>";
 }
 const dot=i=>'<i class="dot" style="background:'+colors[i]+'"></i>'+tiers[i];
-function bar(p,i,max=1,decimals=1){
-  return p==null?"—":'<div class="track"><b><i style="background:'+colors[i]+';width:'+p/max*100+'%"></i></b><span>'+pct(p,decimals)+'</span></div>';
+const num=(v,d=4)=>v==null?"—":v.toFixed(d);
+const teamMode=()=>el("mode").value==="knn"?"history":el("mode").value;
+function bar(p,i,max=1,decimals=1,percent=true){
+  const text=percent?pct(p,decimals):num(p,decimals);
+  return p==null?"—":'<div class="track"><b><i style="background:'+colors[i]+';width:'+p/max*100+'%"></i></b><span>'+text+'</span></div>';
 }
 const actions=h=>h.map((n,i)=>n?names[i]+" "+fmt(n):"").filter(Boolean).join(" · ")||"—";
+
+function breakdown(label,r){
+  const h=r.entropy_bits, mi=r.source_mi_bits;
+  if(h==null) return "<div>"+label+"<p>没有达到样本门槛的条件组</p></div>";
+  const share=h>0?Math.min(1,mi/h):0;
+  return '<div><div class="heading"><b>'+label+'</b><strong>'+(h>0?"来源解释 "+pct(share):"条件熵为 0")+'</strong></div>'+
+    '<div class="stack"><i style="width:'+share*100+'%"></i><i style="width:'+(h>0?100-share*100:0)+'%"></i></div>'+
+    '<span class="dot source"></span>来源互信息 '+num(mi)+' bit　<span class="dot within"></span>来源内熵 '+num(r.entropy_given_source_bits)+' bit'+
+    '<p>两来源共同出现的样本 '+fmt(r.both_sources)+' / '+fmt(r.covered)+'，仅在这些样本中计算的互信息为 '+
+    (r.both_sources?num(r.source_mi_overlap_bits)+" bit":"—")+'</p></div>';
+}
+
+function showInfo(d,mode){
+  const single=d.conditions[mode], joint=d.joint[teamMode()];
+  const maximum=Math.max(.001,...[...single,...joint].map(r=>r.entropy_bits));
+  el("method").textContent="固定任务和时间步，单体另固定槽位。"+methods[mode][1]+(mode==="knn"?
+    " 每个查询等权，混合互信息用同一批近邻的来源和动作估计。联合统计仍匹配完整历史。":"。")+" 精确分组至少 "+min+" 条。";
+  if(d.missing_masks) el("method").textContent+=" 其中 "+fmt(d.missing_masks)+" 局缺少可用动作记录，仅在缺失组内比较。";
+  table("info",["对象","来源","覆盖数 / 总数","覆盖率","条件熵 (bit)","平均有效数","来源互信息 (bit)","独立命中率"],
+    [single,joint].flatMap((group,j)=>group.map((r,i)=>[j?"联合":"单体",dot(i),fmt(r.covered)+" / "+fmt(r.total),
+      pct(r.coverage,2),bar(r.entropy_bits,i,maximum,4,false),num(r.mean_effective_actions,3),
+      num(r.source_mi_bits),pct(r.independent_support_mass,2)])));
+  el("split").innerHTML=breakdown("单体 · "+methods[mode][0],single[2])+breakdown("联合 · "+methods[teamMode()][0],joint[2]);
+}
+
+function selectCases(){
+  const t=el("jointTask").value, select=el("sample");
+  select.replaceChildren();
+  data[t].joint_examples[teamMode()].forEach((r,i)=>select.add(new Option(
+    "分歧 · 第 "+r.step+" 步 · 组 "+r.group+" · "+fmt(r.n)+" 条",i)));
+  select.add(new Option("全部有效步","all"));
+  select.add(new Option("第一步","opening"));
+  showPatterns();
+}
+
+function showPatterns(){
+  const t=el("jointTask").value, d=data[t], m=teamMode(), id=el("sample").value;
+  const sample=d.joint_distribution[id]??d.joint_examples[m][+id];
+  const {totals,counts,patterns,n,unique}=sample;
+  const denom=[...totals,n];
+  const scope=sample.step?"按"+methods[m][0]+"匹配全队 · 示例种子 "+sample.seed:
+    (id==="all"?"全部有效团队步":"第一步")+" · 合并不同局面";
+  el("jointCaption").textContent="任务 "+t+" · "+scope+" · "+fmt(n)+" 次 · "+fmt(unique)+" 种组合。槽位按 1–10 排列，短横线表示该槽位未参与。";
+  const tuple=items=>'<div class="tuple">'+items.join("")+'</div>';
+  const freq=(x,y)=>[x,y,x+y].map((count,i)=>bar(denom[i]?count/denom[i]:null,i,1,2));
+  const rows=patterns.map((p,j)=>[tuple(p.map((a,s)=>{
+    const cls=a<0?"off":patterns.some(q=>q[s]!==a)?"varies":"live";
+    return '<span class="'+cls+'">'+(a<0?"–":names[a])+'</span>';
+  })),...freq(counts[0][j],counts[1][j])]);
+  if(unique>patterns.length){
+    const rest=counts.map((xs,i)=>totals[i]-xs.reduce((a,b)=>a+b,0));
+    rows.push(["其余 "+fmt(unique-patterns.length)+" 种组合",...freq(...rest)]);
+  }
+  table("patterns",[tuple(Array.from({length:10},(_,i)=>"<span>"+(i+1)+"</span>")),
+    ...tiers.map((_,i)=>dot(i)+"<small>"+fmt(denom[i])+" 次</small>")],rows);
+  const hit=sample.step?"按该混合组的各槽位动作频率独立采样，命中组内已见组合的概率为 "+pct(sample.mass,2)+"。":"";
+  el("jointNote").textContent=hit+(n?"各列按各自样本数归一化，紫色标出所列组合中动作不同的槽位。":"没有在场且存活的友方单位。")+
+    "分歧样本最多列出 5 个出现多种组合的组，按混合样本量排序。完整频数见 joint_distribution.csv 和 joint_groups.csv。";
+}
+
+function compareTasks(){
+  el("comparison").hidden=tasks.length===1;
+  const unit=el("unit").value, team=unit==="joint", mode=team?teamMode():el("mode").value;
+  el("rank").querySelector('[value="two_candidates"]').disabled=team;
+  if(team&&el("rank").value==="two_candidates") el("rank").value="source_mi_bits";
+  const rank=el("rank").value, metric=rank==="source_mi_bits"?"entropy_bits":rank;
+  const title={entropy_bits:"条件熵 (bit)",mean_effective_actions:"平均有效数",two_candidates:"双峰候选率"}[metric];
+  const rows=t=>data[t][unit][mode], mixed=t=>rows(t)[2];
+  const sorted=[...tasks].sort((a,b)=>(mixed(b)[rank]??-1)-(mixed(a)[rank]??-1));
+  const upper=Math.max(.001,...tasks.flatMap(t=>rows(t).map(r=>r[metric])));
+  const maxMI=Math.max(.001,...tasks.map(t=>mixed(t).source_mi_bits));
+  const rate=metric==="two_candidates";
+  el("order").textContent=methods[mode][0]+" · 三组显示"+title+"，互信息与覆盖率取混合数据。点击任务编号查看明细。";
+  table("tasks",["任务",...tiers.map((_,i)=>dot(i)),"互信息 (bit)","覆盖率","覆盖数"],
+    sorted.map(t=>['<button data-task="'+t+'">'+t+'</button>',...rows(t).map((r,i)=>bar(r[metric],i,upper,rate?2:4,rate)),
+      bar(mixed(t).source_mi_bits,2,maxMI,4,false),pct(mixed(t).coverage,2),fmt(mixed(t).covered)]));
+}
+
 function render(){
   const task=el("task").value,mode=el("mode").value,d=data[task], dist=d.distribution;
   const scope=task==="all"?tasks.length+" 个任务":"任务 "+task;
@@ -673,8 +998,12 @@ function render(){
   table("bars",["动作",...dist.map((r,i)=>dot(i)+"<span>"+fmt(r.decisions)+" 次</span>")],
     names.map((name,j)=>[name,...dist.map((r,i)=>bar(r.probs[j],i,max,2))]));
   el("mix").textContent="混合样本中 Half 占 "+pct(dist[0].decisions/dist[2].decisions)+"，High 占 "+pct(dist[1].decisions/dist[2].decisions)+"。";
-  el("method").textContent="固定任务、时间步和槽位。"+methods[mode][1]+(mode==="knn"?"":"。每组至少 "+min+" 条记录。");
-  if(d.missing_masks) el("method").textContent+=" 其中 "+fmt(d.missing_masks)+" 局缺少可用动作记录，仅在缺失组内比较。";
+  showInfo(d,mode);
+  el("jointTask").parentElement.hidden=task!=="all";
+  if(task!=="all") el("jointTask").value=task;
+  selectCases();
+  compareTasks();
+  el("singleMethod").textContent=methods[mode][0]+" · P₁ 和 P₂ 分别为组内最高、第二高动作占比。";
   table("metrics",["来源","覆盖决策数","覆盖率","平均 P₁","平均 P₂","熵 (bit)","主动作占优","双峰候选"],
     d.conditions[mode].map((r,i)=>[dot(i),fmt(r.covered),pct(r.coverage,2),pct(r.mean_p1),pct(r.mean_p2),
     r.entropy_bits==null?"—":r.entropy_bits.toFixed(3),pct(r.dominant),"<strong>"+pct(r.two_candidates,2)+"</strong>"]));
@@ -687,16 +1016,12 @@ function render(){
   if(ex.length) table("examples",["任务","步","槽位","示例种子","样本数","Half","High","混合"],
     ex.map(r=>[r.task,r.step,r.slot,r.example_seed,fmt(r.n),...r.counts.map(actions),actions(r.counts[0].map((v,i)=>v+r.counts[1][i]))]));
   else el("examples").innerHTML="";
-  el("comparison").hidden=tasks.length===1;
-  el("order").textContent=methods[mode][0]+" · 按混合后的双峰候选占比降序排列。点击任务编号查看明细。";
-  const rates=t=>data[t].conditions[mode].map(r=>r.two_candidates);
-  const sorted=[...tasks].sort((a,b)=>(rates(b)[2]??-1)-(rates(a)[2]??-1));
-  const upper=Math.max(0.1,Math.ceil(10*Math.max(...tasks.flatMap(rates)))/10);
-  table("tasks",["任务",...tiers.map((_,i)=>dot(i)),"混合覆盖率","混合有效动作"],
-    sorted.map(t=>['<button data-task="'+t+'">'+t+'</button>',...rates(t).map((v,i)=>bar(v,i,upper,2)),
-      pct(data[t].conditions[mode][2].coverage,2),fmt(data[t].distribution[2].decisions)]));
 }
 el("task").onchange=el("mode").onchange=render;
+el("jointTask").onchange=selectCases;
+el("sample").onchange=showPatterns;
+el("unit").onchange=el("rank").onchange=compareTasks;
+el("jointTask").value=[...tasks].sort((a,b)=>(data[b].joint.history[2].source_mi_bits??-1)-(data[a].joint.history[2].source_mi_bits??-1))[0];
 el("tasks").onclick=ev=>{if(ev.target.dataset.task){el("task").value=ev.target.dataset.task;render();window.scrollTo(0,0);el("task").focus()}};
 render();
 </script></body></html>"""
